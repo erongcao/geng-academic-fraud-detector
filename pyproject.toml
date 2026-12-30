@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "geng-academic-fraud-detector"
+version = "2.0.0"
+description = "Evidence-backed academic integrity screening toolkit and Agent Skill (耿同学六式)."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "wooly99" }, { name = "erongcao" }]
+keywords = ["academic-integrity", "image-forensics", "statcheck", "GRIM", "agent-skill"]
+dependencies = [
+  "pymupdf>=1.23.0",
+  "pypdf>=4.0.0",
+  "Pillow>=10.0.0",
+  "numpy>=1.24.0",
+  "scipy>=1.11.0",
+  "requests>=2.31.0",
+  "openpyxl>=3.1.0",
+]
+
+[project.optional-dependencies]
+cv = ["opencv-python-headless>=4.8.0"]
+dev = ["pytest>=7.4.0"]
+
+[project.urls]
+Homepage = "https://github.com/erongcao/geng-academic-fraud-detector"
+Upstream = "https://github.com/wooly99/geng-academic-fraud-detector"
+
+[tool.setuptools]
+py-modules = []
+
+[tool.pytest.ini_options]
+pythonpath = ["scripts"]
+testpaths = ["tests"]
+addopts = "-q"
