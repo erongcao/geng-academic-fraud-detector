@@ -1,86 +1,120 @@
-# 耿同学 Skill：学术论文打假检测器
+# 耿同学学术诚信筛查工具包
 
-一个 AI Agent Skill，用 AI 辅助检测学术论文中的数据造假、图片复用、统计异常等学术不端行为。
+[English version](README_EN.md)
 
-灵感来源于 B 站 UP 主耿同学讲故事，他在 36 天内揭露了同济、南开、中山、上海大学 4 所高校的 5 位杰青学术造假，被网友称为"学术圈海瑞"。
+本仓库是 [wooly99/geng-academic-fraud-detector](https://github.com/wooly99/geng-academic-fraud-detector) 的升级 fork。上游项目提供了以「耿同学六式」组织的 Agent Skill；本 fork 把它扩展为**可执行、可复核证据**的 Python 筛查工具包，并保留升级后的 Agent Skill。
 
-## 安装
+灵感来源于「耿同学讲故事」。耿同学强调对照原图、核对数据和给出证据链。本工具继承这一方向，但所有自动输出都只是**筛查信号**，不是学术不端定论。
 
-```bash
-npx skills add https://github.com/wooly99/geng-academic-fraud-detector
-```
+## 本 fork 升级了什么
 
-安装后 Skill 会被添加到你的 Agent skills 目录中。
-
-## 使用方式
-
-安装后，在 AI Agent 对话中直接说：
-
-```
-帮我打假这篇论文 /path/to/paper.pdf
-```
-
-Agent 会读取论文 PDF，按照"耿同学六式"逐一检测，最终输出一份结构化的打假报告。
+- 从“只靠提示词阅读 PDF”升级为可运行脚本：图像取证、统计核对、文献元数据检查、统一 CLI。
+- 图像模块可提取 PDF 内嵌图，检测旋转/翻转/裁剪后的候选复用，并给出 ELA 与接缝/背景噪声信号。
+- 统计模块实现 GRIM、statcheck 风格 p 值重算、末位数字、相同 SD、列间恒定差值和 p 值聚集检查。
+- 文献模块查询 Crossref 与 PubMed，生成 PubPeer 检索链接，并在超时、离线、限流时优雅降级。
+- 提供中英双语 README 与使用说明，以及 pytest 自动化测试。
+- Skill 要求智能体运行脚本、目视复核对比图，并遵守“信号 ≠ 证明”的护栏。
 
 ## 检测维度（耿同学六式）
 
-| 式 | 名称 | 检测内容 | 灵感来源 |
-|----|------|----------|----------|
-| 一 | 图片复用 | 同一图片被旋转/翻转/裁剪后用于不同实验 | 耿同学最经典的手法 |
-| 二 | 数据造假 | 数值分布异常、标准差不合理、数据太完美 | 同济王平 Nature 论文 |
-| 三 | 图片拼接 | Western blot 泳道拼接、背景不一致 | 中山康铁邦案 |
-| 四 | 统计异常 | p-hacking、样本量不匹配、选择性报告 | — |
-| 五 | 产出异常 | 不合理的发表频率、切片发表 | "硕士3年84篇SCI" |
-| 六 | 方法矛盾 | 实验描述内部矛盾、时间线冲突 | — |
+| 式 | 名称 | 本工具做什么 |
+|----|------|----------------|
+| 一 | 图片复用 | 感知哈希、SSIM、互相关、可选关键点匹配，输出并排对比图 |
+| 二 | 数据异常 | GRIM、末位数字、相同 SD、列间恒定关系 |
+| 三 | 图片拼接 | ELA 异常评分、垂直/水平接缝与背景噪声不连续 |
+| 四 | 统计异常 | 由 t / F / χ² / r 重算 p 值，检查决策性差异与 p 值聚集 |
+| 五 | 产出与时间线 | PubMed 发表时间与作者近年文献量的粗粒度检查 |
+| 六 | 引用与方法学 | DOI/PMID 解析、Crossref 撤稿/更正、参考文献 DOI、PubPeer 链接 |
 
-## 冒烟测试
+## 安装
 
-我用一篇已被 PLOS ONE 撤稿的论文（[doi:10.1371/journal.pone.0313446](https://doi.org/10.1371/journal.pone.0313446)）进行了测试。
+### Agent Skill
 
-Skill 成功检出：
-- **图片复用**：Figure 1D/4A、Figure 2A/5A 面板重复
-- **数据造假**：Figure 1E/4B 的原始数据完全相同（两批"独立实验"数据一模一样）
-- **方法矛盾**：双侧处理的伦理问题 + 实验设计逻辑矛盾
-
-完整报告见 [test/example-report.md](test/example-report.md)
-
-## 输出示例
-
-```markdown
-# 🔍 耿同学打假报告
-
-## 综合评定：🔴 实锤
-
-### 发现 1：数据复用
-- 位置：Figure 1E vs Figure 4B
-- 描述：两批"独立实验"的原始计数数据完全相同
-- 严重程度：🔴
-
-## 耿同学辣评
-"同一组小鼠的视网膜细胞，在两个'独立实验'里数出了一模一样的数量
-——这不是科学，这是 Ctrl+C Ctrl+V。"
+```bash
+npx skills add https://github.com/erongcao/geng-academic-fraud-detector
 ```
 
-## 局限性
+### Python 工具包
 
-- **图像分析**：基于视觉理解而非像素级分析，无法进行 ELA（Error Level Analysis）
-- **依赖文本**：对纯图片型论文（如大量显微镜图）的检测能力有限
-- **无法验证原始数据**：只能基于论文中呈现的信息进行分析
-- **可能误报**：单一异常点不应作为定性依据
+需要 Python 3.10+。
 
-## 免责声明
+```bash
+git clone https://github.com/erongcao/geng-academic-fraud-detector.git
+cd geng-academic-fraud-detector
+python3 -m pip install -r requirements.txt
+# 可选
+python3 -m pip install -r requirements-optional.txt
+python3 -m pip install -r requirements-dev.txt
+```
 
-- 本工具仅供学术讨论和教育用途
-- AI 分析存在误报和漏报的可能
-- 学术不端的最终认定需要专业机构调查
-- 请勿将本工具的输出作为指控他人的唯一证据
+核心依赖：`pymupdf`、`pypdf`、`Pillow`、`numpy`、`scipy`、`requests`。`opencv-python-headless` 为可选增强；未安装时自动回退。
 
-## 致敬
+## 快速开始
 
-致敬耿洪伟（耿同学讲故事），一个用勇气、严谨、公心和幽默守护学术净土的孤勇者。
+```bash
+python3 scripts/analyze_paper.py paper.pdf --out-dir out/paper --skip-network
+```
 
-> "我不是什么英雄，我只是个退学的博士生，恰好会看图。"
+有网络时可去掉 `--skip-network`，以查询 Crossref、PubMed 和 PubPeer 页面可达性。
 
-## License
+输出包括：
 
-MIT
+- `out/paper/report.json`
+- `out/paper/report.md`
+- `out/paper/images_module/` 提取图、对比图、ELA 热图
+- `out/paper/stats_module/stats_checker.json`
+- `out/paper/lit_module/lit_checker.json`
+
+更完整的命令与标记解释见：
+
+- [docs/USAGE_ZH.md](docs/USAGE_ZH.md)
+- [docs/USAGE_EN.md](docs/USAGE_EN.md)
+
+## 模块用法
+
+```bash
+python3 scripts/image_forensics.py paper.pdf --out-dir out/images
+python3 scripts/stats_checker.py --pdf paper.pdf --csv table.csv --out-dir out/stats
+python3 scripts/lit_checker.py --doi 10.xxxx/xxxxx --out-dir out/lit
+python3 scripts/analyze_paper.py paper.pdf --out-dir out/full --render-pages
+```
+
+## 输出格式
+
+`report.json` 含 `screening_only: true`、六式维度映射、每条 finding 的位置/严重程度/证据/产物路径。严重程度表示**人工复核优先级**，不是不端等级。
+
+`report.md` 按六式列出信号，并附人工复核清单与免责声明。
+
+## 测试
+
+```bash
+python3 -m pytest
+```
+
+测试使用合成图像和合成 PDF，覆盖精确/旋转/翻转/裁剪复用、接缝与 ELA 信号、GRIM、p 值重算、列差、末位数字、文献解析与 mock API，以及 `--skip-network` 端到端冒烟。
+
+上游示例报告仍保留在 [test/example-report.md](test/example-report.md)，用于说明早期纯提示词 skill 的输出形态。该示例讨论的是一篇已公开撤稿论文；本 fork 的自动测试不依赖真实论文。
+
+## 局限
+
+- 自动比对可能把相似构图、合法重复对照或压缩伪影标为候选。
+- GRIM 假定整数尺度数据。
+- 统计重算默认双侧检验，并依赖文本解析质量。
+- 扫描件、低分辨率图和严重裁切会降低召回。
+- 网络接口失败只记录警告，不构成论文问题。
+- 本工具不能获取未公开的原始数据。
+
+## 学术诚信声明
+
+- 仅供学术讨论、教学和人工复核辅助。
+- 筛查信号不是指控依据，更不是最终认定。
+- 请勿根据单一信号公开指控研究者。
+- 最终认定属于期刊、机构与正式调查程序。
+- 使用者应尊重名誉权，并核对原始证据。
+
+## 归因与许可
+
+- 上游： [wooly99/geng-academic-fraud-detector](https://github.com/wooly99/geng-academic-fraud-detector)
+- 精神来源：耿同学讲故事
+- 本 fork： [erongcao/geng-academic-fraud-detector](https://github.com/erongcao/geng-academic-fraud-detector)
+- License: [MIT](LICENSE)

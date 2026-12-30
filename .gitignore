@@ -1,3 +1,15 @@
 node_modules/
 test/*.pdf
 .DS_Store
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+dist/
+build/
+out/
+output/
+.coverage
+htmlcov/
