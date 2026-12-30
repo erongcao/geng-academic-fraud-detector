@@ -78,7 +78,7 @@ python3 scripts/lit_checker.py --pdf /path/to/paper.pdf --out-dir /path/to/out/l
 
 ### 第一式：图片复用
 
-脚本：`image_forensics.py` 提取 PDF 内嵌图像（必要时渲染页面），用 pHash/dHash 比较 0°/90°/180°/270° 及水平/垂直翻转，并用 SSIM、归一化互相关，以及可用时的关键点匹配，寻找裁剪或缩放重叠。
+脚本：`image_forensics.py` 提取 PDF 内嵌图像（必要时渲染页面），按浅色或深色 gutter 拆分显微网格，并去掉浅色标题边。用 pHash/dHash 比较 0°/90°/180°/270° 及水平/垂直翻转，并用 SSIM、归一化互相关。安装 OpenCV 后，还会对连续色调显微图/印迹做局部特征匹配（优先 SIFT，其次 AKAZE/ORB），经 Lowe ratio 与 RANSAC 单应/仿射验证，再用重叠区对齐后的 SSIM 复核；并对照水平、垂直翻转副本，以发现部分视野重叠和翻转面板。不同荧光通道的同结构图像不会记为复用。对比图用红框和蓝点标出 RANSAC 内点区域，供人工复核。
 
 人工复核要点：
 
@@ -98,7 +98,7 @@ python3 scripts/lit_checker.py --pdf /path/to/paper.pdf --out-dir /path/to/out/l
 
 ### 第三式：图片拼接
 
-脚本：对候选图做 ELA 异常评分，并检查类似 Western blot 的垂直/水平接缝与背景噪声不连续。
+脚本：对连续色调照片、明场显微图和印迹做 ELA 异常评分，并检查类似 Western blot 的垂直/水平接缝与背景噪声不连续。矢量图、文字标注、清晰分图边框和稀疏荧光环不作为 ELA 拼接信号。若整图重压缩误差中位数过低，边缘热点也不会单独记为拼接信号。
 
 人工复核要点：
 
@@ -186,7 +186,7 @@ python3 scripts/lit_checker.py --pdf /path/to/paper.pdf --out-dir /path/to/out/l
 ## 局限
 
 - 扫描版 PDF 若无内嵌图，需加 `--render-pages`，误报可能上升。
-- OpenCV 未安装时，关键点匹配会跳过，哈希与 SSIM/NCC 仍可用。
+- OpenCV 未安装时，局部特征匹配（含翻转核对）会跳过，哈希与 SSIM/NCC 仍可用。安装 `opencv-python-headless` 可启用 SIFT/AKAZE/ORB 部分重叠检测。
 - GRIM 不适用于连续测量均值。
 - 文献 API 可能超时、限流或离线。
 - 本工具不能替代原始数据审查。

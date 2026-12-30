@@ -33,13 +33,18 @@ Every finding carries `screening_flag: true`. A flag means “worth a human look
 - `exact_or_near_duplicate`: pixels or hashes nearly match.
 - `transformed_reuse`: still highly similar after rotation or flip.
 - `cropped_or_scaled_overlap`: cross-correlation suggests a cropped or scaled overlap.
-- Open the side-by-side sheets in `comparisons/` and rule out similar composition or a legitimately shared control.
+- `local_feature_overlap`: local keypoints plus RANSAC geometry support a partial field-of-view overlap. The overlapping field is warped into alignment and must still look similar. Comparison sheets box the inlier region.
+- `flipped_partial_overlap`: the same local-feature check matches after a horizontal or vertical flip.
+- Same-structure panels from different fluorescence channels are not treated as reuse.
+- Open the side-by-side sheets in `comparisons/` and rule out similar composition or a legitimately shared control. Red boxes and blue points mark the matched inlier region.
 
 ### Image splicing
 
-- Elevated ELA score: local compression history may differ.
+- Elevated ELA score: local compression history may differ on continuous-tone photos, bright-field microscopy, or blots.
 - Vertical / horizontal seam: background mean or noise jumps at a column or row.
-- Arrows, crop edges, and contrast edits can create false positives.
+- Charts, labels, panel borders, and sparse fluorescence fields are excluded from ELA splice flags.
+- Panels whose overall recompression error is too low for ELA to separate ordinary tissue edges are also left unflagged.
+- Arrows, crop edges, and contrast edits can still create false positives.
 
 ### Statistics and data
 

@@ -9,7 +9,7 @@ The work is inspired by 耿同学讲故事, who emphasized side-by-side figure c
 ## What this fork upgrades
 
 - Replaces text-only PDF prompting with runnable modules for image forensics, statistical checks, literature metadata, and a unified CLI.
-- Extracts embedded PDF images, screens for reuse after rotation, flip, crop, or scale, and records ELA plus seam/background-noise signals.
+- Extracts embedded PDF images, splits light- and dark-background microscopy grids, screens for reuse after rotation, flip, crop, scale, or partial field-of-view overlap, and records ELA plus seam signals on continuous-tone regions.
 - Implements GRIM, statcheck-style p-value recomputation, trailing-digit tests, identical SDs, constant column relationships, and p-value clustering.
 - Queries Crossref and PubMed, builds PubPeer lookup URLs, and degrades cleanly on timeout, offline use, or rate limits.
 - Adds bilingual documentation and a pytest suite.
@@ -19,9 +19,9 @@ The work is inspired by 耿同学讲故事, who emphasized side-by-side figure c
 
 | # | Dimension | What the toolkit does |
 |---|-----------|------------------------|
-| 1 | Image reuse | Perceptual hashes, SSIM, cross-correlation, optional keypoint matching, side-by-side sheets |
+| 1 | Image reuse | Perceptual hashes, SSIM, cross-correlation, optional local-feature matching including flips, side-by-side sheets |
 | 2 | Data anomalies | GRIM, trailing digits, identical SDs, constant column relationships |
-| 3 | Image splicing | ELA anomaly scores plus vertical/horizontal seam and background-noise checks |
+| 3 | Image splicing | ELA anomaly scores on continuous-tone regions plus vertical/horizontal seam and background-noise checks |
 | 4 | Statistical anomalies | Recompute p-values from t / F / χ² / r; flag decision-changing gaps and p-value clustering |
 | 5 | Publication pattern / timeline | Coarse PubMed timeline and recent author-volume checks |
 | 6 | Citations and methods | DOI/PMID parsing, Crossref retractions/corrections, reference DOI resolution, PubPeer URLs |
@@ -47,7 +47,7 @@ python3 -m pip install -r requirements-optional.txt
 python3 -m pip install -r requirements-dev.txt
 ```
 
-Core dependencies are `pymupdf`, `pypdf`, `Pillow`, `numpy`, `scipy`, and `requests`. `opencv-python-headless` is optional; the toolkit falls back when it is absent.
+Core dependencies are `pymupdf`, `pypdf`, `Pillow`, `numpy`, `scipy`, and `requests`. `opencv-python-headless` is optional (`requirements-optional.txt` or the `cv` extra) and enables SIFT/AKAZE/ORB local-feature matching; the toolkit falls back to hashes and SSIM/NCC when it is absent.
 
 ## Quickstart
 

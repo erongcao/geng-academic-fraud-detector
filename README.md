@@ -9,7 +9,7 @@
 ## 本 fork 升级了什么
 
 - 从“只靠提示词阅读 PDF”升级为可运行脚本：图像取证、统计核对、文献元数据检查、统一 CLI。
-- 图像模块可提取 PDF 内嵌图，检测旋转/翻转/裁剪后的候选复用，并给出 ELA 与接缝/背景噪声信号。
+- 图像模块可提取 PDF 内嵌图，拆分浅色/深色显微网格，检测旋转/翻转/裁剪及局部视野重叠，并给出面向连续色调图像的 ELA 与接缝信号。
 - 统计模块实现 GRIM、statcheck 风格 p 值重算、末位数字、相同 SD、列间恒定差值和 p 值聚集检查。
 - 文献模块查询 Crossref 与 PubMed，生成 PubPeer 检索链接，并在超时、离线、限流时优雅降级。
 - 提供中英双语 README 与使用说明，以及 pytest 自动化测试。
@@ -19,9 +19,9 @@
 
 | 式 | 名称 | 本工具做什么 |
 |----|------|----------------|
-| 一 | 图片复用 | 感知哈希、SSIM、互相关、可选关键点匹配，输出并排对比图 |
+| 一 | 图片复用 | 感知哈希、SSIM、互相关、可选局部特征匹配（含翻转），输出并排对比图 |
 | 二 | 数据异常 | GRIM、末位数字、相同 SD、列间恒定关系 |
-| 三 | 图片拼接 | ELA 异常评分、垂直/水平接缝与背景噪声不连续 |
+| 三 | 图片拼接 | 连续色调图像的 ELA 异常评分、垂直/水平接缝与背景噪声不连续 |
 | 四 | 统计异常 | 由 t / F / χ² / r 重算 p 值，检查决策性差异与 p 值聚集 |
 | 五 | 产出与时间线 | PubMed 发表时间与作者近年文献量的粗粒度检查 |
 | 六 | 引用与方法学 | DOI/PMID 解析、Crossref 撤稿/更正、参考文献 DOI、PubPeer 链接 |
@@ -47,7 +47,7 @@ python3 -m pip install -r requirements-optional.txt
 python3 -m pip install -r requirements-dev.txt
 ```
 
-核心依赖：`pymupdf`、`pypdf`、`Pillow`、`numpy`、`scipy`、`requests`。`opencv-python-headless` 为可选增强；未安装时自动回退。
+核心依赖：`pymupdf`、`pypdf`、`Pillow`、`numpy`、`scipy`、`requests`。`opencv-python-headless` 为可选增强（见 `requirements-optional.txt` 或 `cv` extra），用于 SIFT/AKAZE/ORB 局部特征匹配；未安装时自动回退到哈希与 SSIM/NCC。
 
 ## 快速开始
 

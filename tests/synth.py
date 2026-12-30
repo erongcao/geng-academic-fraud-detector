@@ -68,6 +68,81 @@ def spliced_ela_image(size: tuple[int, int] = (180, 180)) -> Image.Image:
     return Image.open(out).convert("RGB")
 
 
+def feature_rich_panel(seed: int = 51, size: tuple[int, int] = (240, 200)) -> Image.Image:
+    rng = np.random.default_rng(seed)
+    image = Image.new("RGB", size, (236, 232, 226))
+    draw = ImageDraw.Draw(image)
+    for _ in range(28):
+        x = int(rng.integers(8, size[0] - 28))
+        y = int(rng.integers(8, size[1] - 28))
+        w = int(rng.integers(10, 26))
+        h = int(rng.integers(10, 26))
+        color = tuple(int(v) for v in rng.integers(20, 180, size=3))
+        if rng.random() < 0.5:
+            draw.ellipse((x, y, x + w, y + h), fill=color)
+        else:
+            draw.rectangle((x, y, x + w, y + h), outline=color, width=2)
+    return image
+
+
+def overlapping_crops(seed: int = 51, size: tuple[int, int] = (240, 200)) -> tuple[Image.Image, Image.Image]:
+    base = feature_rich_panel(seed=seed, size=size)
+    left = base.crop((8, 12, 168, 180))
+    right = base.crop((72, 28, 232, 192))
+    return left, right
+
+
+def dark_fluorescence_grid() -> Image.Image:
+    canvas = Image.new("RGB", (520, 280), (255, 255, 255))
+    rng = np.random.default_rng(3)
+    for i, x in enumerate((20, 190, 360)):
+        panel = np.clip(rng.normal(18, 6, size=(200, 140, 3)), 0, 255).astype(np.uint8)
+        panel[70:110, 20:120] = (40, 180, 70)
+        canvas.paste(Image.fromarray(panel, mode="RGB"), (x, 40))
+    return canvas
+
+
+def dark_gutter_fluorescence_grid() -> Image.Image:
+    """Fluorescence panels separated by uniform black gutters."""
+    canvas = Image.new("RGB", (520, 280), (0, 0, 0))
+    rng = np.random.default_rng(9)
+    for x in (20, 190, 360):
+        panel = np.clip(rng.normal(28, 8, size=(200, 140, 3)), 0, 255).astype(np.uint8)
+        panel[60:120, 18:122] = (30, 170, 80)
+        canvas.paste(Image.fromarray(panel, mode="RGB"), (x, 40))
+    return canvas
+
+
+def fluorescence_panel(seed: int = 4, size: tuple[int, int] = (180, 140)) -> Image.Image:
+    rng = np.random.default_rng(seed)
+    panel = np.clip(rng.normal(16, 5, size=(size[1], size[0], 3)), 0, 255).astype(np.uint8)
+    panel[size[1] // 3 : 2 * size[1] // 3, 12 : size[0] - 12] = (35, 160, 70)
+    return Image.fromarray(panel, mode="RGB")
+
+
+def channel_panel(seed: int = 12, channel: str = "green", size: tuple[int, int] = (160, 140)) -> Image.Image:
+    """Same structural field rendered as a single fluorescence channel."""
+    rng = np.random.default_rng(seed)
+    gray = np.clip(rng.normal(18, 5, size=(size[1], size[0])), 0, 255)
+    gray[40:90, 20:140] = np.clip(rng.normal(170, 12, size=(50, 120)), 0, 255)
+    rgb = np.zeros((size[1], size[0], 3), dtype=np.uint8)
+    index = {"red": 0, "green": 1, "blue": 2}[channel]
+    rgb[..., index] = gray.astype(np.uint8)
+    return Image.fromarray(rgb, mode="RGB")
+
+
+def simple_bar_chart(seed: int = 8) -> Image.Image:
+    image = Image.new("RGB", (220, 180), (255, 255, 255))
+    draw = ImageDraw.Draw(image)
+    rng = np.random.default_rng(seed)
+    draw.line((30, 150, 200, 150), fill=(0, 0, 0), width=2)
+    draw.line((30, 20, 30, 150), fill=(0, 0, 0), width=2)
+    for i, x in enumerate((50, 90, 130, 170)):
+        h = int(rng.integers(30, 110))
+        draw.rectangle((x, 150 - h, x + 24, 150), fill=(40, 40, 40))
+    return image
+
+
 def make_screening_pdf(path: Path) -> Path:
     """Create a synthetic PDF with duplicated images and statistical inconsistencies."""
     path.parent.mkdir(parents=True, exist_ok=True)

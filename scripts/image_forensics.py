@@ -9,7 +9,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import io
+import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
@@ -45,14 +47,17 @@ except ImportError:
 
 
 MIN_IMAGE_SIDE = 48
-MIN_PANEL_SIDE = 96
-MAX_PANELS_PER_FIGURE = 10
-MAX_SCREEN_SIDE = 1000
+MIN_PANEL_SIDE = 64
+MAX_PANELS_PER_FIGURE = 48
+MAX_SCREEN_SIDE = 1800
+FEATURE_MIN_INLIERS = 14
+FEATURE_MAX_SIDE = 640
+FEATURE_NFEATURES = 800
 HASH_SIZE = 8
 PHASH_MATCH = 10
 DHASH_MATCH = 12
-PHASH_PREFILTER = 16
-DHASH_PREFILTER = 18
+PHASH_PREFILTER = 12
+DHASH_PREFILTER = 14
 SSIM_MATCH = 0.82
 NCC_CROP_MATCH = 0.88
 ORB_MATCH_MIN = 18
@@ -446,6 +451,19 @@ def ela_score(image: Image.Image) -> dict[str, Any]:
     flagged = (score >= 0.60 and hot_ratio >= 2.8 and ratio >= 5.5) or (
         hot_ratio >= 4.0 and block_cv >= 0.85 and score >= 0.70
     )
+    # Near-zero median ELA makes p99 ratios explode on ordinary tissue edges.
+    if median < 1.8:
+        flagged = False
+    elif flagged:
+        gray = np.asarray(
+            ImageOps.grayscale(_to_rgb(image).resize((ela.shape[1], ela.shape[0]))),
+            dtype=np.float64,
+        )
+        mag = np.hypot(sobel(gray, axis=0), sobel(gray, axis=1))
+        hot = ela >= np.percentile(ela, 95)
+        edge = mag >= np.percentile(mag, 75)
+        if hot.any() and float((hot & edge).sum() / hot.sum()) >= 0.80:
+            flagged = False
     return {
         "score": round(score, 4),
         "p99_median_ratio": round(ratio, 4),
@@ -537,25 +555,42 @@ def _whitespace_bands(mask: np.ndarray, min_gap: int = 4) -> list[tuple[int, int
     return bands
 
 
-def split_panels(image: Image.Image, min_side: int = MIN_IMAGE_SIDE) -> list[Image.Image]:
-    """Split a composite figure into panels using near-white, low-variance gutters."""
+def _axis_projection(gray: np.ndarray, axis: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    if axis == 0:
+        return gray.mean(axis=0), gray.std(axis=0), (gray > 245).mean(axis=0), (gray < 22).mean(axis=0)
+    return gray.mean(axis=1), gray.std(axis=1), (gray > 245).mean(axis=1), (gray < 22).mean(axis=1)
+
+
+def _light_gutter_mask(gray: np.ndarray, axis: int) -> np.ndarray:
+    """Near-white, low-texture gutters used by light-background microscopy grids."""
+    mean, std, light, _dark = _axis_projection(gray, axis)
+    return ((light > 0.82) | ((mean > 246) & (std < 12))) & (std < 22)
+
+
+def _dark_gutter_mask(gray: np.ndarray, axis: int) -> np.ndarray:
+    """Uniform near-black gutters. Textured fluorescence interiors are not gutters."""
+    mean, std, _light, dark = _axis_projection(gray, axis)
+    return (dark > 0.96) & (std < 8) & (mean < 16)
+
+
+def _has_internal_gap(gaps: list[tuple[int, int]], length: int) -> bool:
+    return any(start > 1 and end < length - 1 for start, end in gaps)
+
+
+def _split_panels_once(image: Image.Image, min_side: int = MIN_PANEL_SIDE) -> list[Image.Image]:
     gray = gray_array(image)
     height, width = gray.shape
-    # Ignore label margins so gutters inside a composite figure are still visible.
-    row_m = max(1, int(0.08 * width))
-    col_m = max(1, int(0.08 * height))
-    row_view = gray[:, row_m : max(row_m + 1, width - row_m)]
-    col_view = gray[col_m : max(col_m + 1, height - col_m), :]
-    # Use mean+variance so pale tissue rows inside a panel are not treated as gutters.
-    row_white = (row_view.mean(axis=1) > 242) & (row_view.std(axis=1) < 14)
-    col_white = (col_view.mean(axis=0) > 242) & (col_view.std(axis=0) < 14)
-    min_gap = max(8, min(height, width) // 120)
-    row_gaps = _whitespace_bands(row_white, min_gap=min_gap)
-    col_gaps = _whitespace_bands(col_white, min_gap=min_gap)
-    min_panel_w = max(min_side, MIN_PANEL_SIDE, int(0.08 * width))
-    min_panel_h = max(min_side, MIN_PANEL_SIDE, int(0.08 * height))
+    if min(height, width) < min_side * 2:
+        return [image]
+    min_gap = max(3, min(height, width) // 180)
+    # Prefer light gutters when they exist so dark fluorescence tissue is not sliced.
+    row_gaps = _whitespace_bands(_light_gutter_mask(gray, axis=1), min_gap=min_gap)
+    col_gaps = _whitespace_bands(_light_gutter_mask(gray, axis=0), min_gap=min_gap)
+    if not (_has_internal_gap(row_gaps, height) or _has_internal_gap(col_gaps, width)):
+        row_gaps = _whitespace_bands(_dark_gutter_mask(gray, axis=1), min_gap=min_gap)
+        col_gaps = _whitespace_bands(_dark_gutter_mask(gray, axis=0), min_gap=min_gap)
 
-    def _spans(length: int, gaps: list[tuple[int, int]], min_len: int) -> list[tuple[int, int]]:
+    def _spans(length: int, gaps: list[tuple[int, int]]) -> list[tuple[int, int]]:
         cuts = [0]
         for a, b in gaps:
             if a > 0:
@@ -566,36 +601,121 @@ def split_panels(image: Image.Image, min_side: int = MIN_IMAGE_SIDE) -> list[Ima
         spans = []
         for i in range(len(cuts) - 1):
             a, b = cuts[i], cuts[i + 1]
-            if b - a >= min_len:
+            if b - a >= min_side:
                 spans.append((a, b))
         return spans or [(0, length)]
 
-    row_spans = _spans(height, row_gaps, min_panel_h)
-    col_spans = _spans(width, col_gaps, min_panel_w)
+    row_spans = _spans(height, row_gaps)
+    col_spans = _spans(width, col_gaps)
     if len(row_spans) == 1 and len(col_spans) == 1:
-        return []
-    panels = []
+        return [image]
     rgb = _to_rgb(image)
-    for y0, y1 in row_spans:
-        for x0, x1 in col_spans:
-            crop = rgb.crop((x0, y0, x1, y1))
-            if crop.size[0] < min_panel_w or crop.size[1] < min_panel_h:
-                continue
-            aspect = max(crop.size) / max(1, min(crop.size))
-            if aspect > 4.5:
-                continue
-            if is_informative(crop, min_side=min_side):
+    panels = []
+    # Split one axis at a time so mixed chart/microscopy figures do not get a bad global grid.
+    if len(row_spans) > 1:
+        for y0, y1 in row_spans:
+            crop = rgb.crop((0, y0, width, y1))
+            if min(crop.size) >= min_side:
                 panels.append(crop)
-    # Oversplitting creates hundreds of fragments and quadratic comparison blow-ups.
+        return panels or [image]
+    for x0, x1 in col_spans:
+        crop = rgb.crop((x0, 0, x1, height))
+        if min(crop.size) >= min_side:
+            panels.append(crop)
+    return panels or [image]
+
+
+def trim_label_margins(image: Image.Image) -> Image.Image:
+    """Drop text headers and blank margins sitting above or below a panel."""
+    rgb = _to_rgb(image)
+    gray = gray_array(rgb)
+    height, width = gray.shape
+
+    def _margin_row(row: np.ndarray) -> bool:
+        white = float((row > 240).mean())
+        dark = float((row < 80).mean())
+        # Blank canvas, or sparse dark text on a light header band.
+        if white >= 0.90:
+            return True
+        return white >= 0.55 and 0.008 < dark < 0.32 and float(row.mean()) > 165.0
+
+    top = 0
+    saw_margin = False
+    while top < height // 3 and _margin_row(gray[top]):
+        saw_margin = True
+        top += 1
+    bottom = height
+    while bottom > (2 * height) // 3 and _margin_row(gray[bottom - 1]):
+        saw_margin = True
+        bottom -= 1
+    if not saw_margin or (top == 0 and bottom == height):
+        return rgb
+    if bottom - top < MIN_PANEL_SIDE or width < MIN_PANEL_SIDE:
+        return rgb
+    return rgb.crop((0, top, width, bottom))
+
+
+def split_panels(image: Image.Image, min_side: int = MIN_PANEL_SIDE) -> list[Image.Image]:
+    """Recursively split composite figures on light or dark gutters."""
+
+    def _recurse(img: Image.Image, depth: int) -> list[Image.Image]:
+        parts = _split_panels_once(img, min_side=min_side)
+        if depth >= 6 or (len(parts) == 1 and parts[0].size == img.size):
+            return parts
+        out: list[Image.Image] = []
+        for part in parts:
+            out.extend(_recurse(part, depth + 1))
+        return out
+
+    panels = [
+        trim_label_margins(panel)
+        for panel in _recurse(_to_rgb(image), 0)
+        if min(panel.size) >= min_side and is_informative(panel, min_side=min_side)
+    ]
+    panels = [
+        panel
+        for panel in panels
+        if min(panel.size) >= min_side and is_informative(panel, min_side=min_side)
+    ]
+    # A single unsplit figure is not a panel list.
     if len(panels) < 2:
         return []
     if len(panels) > MAX_PANELS_PER_FIGURE:
-        # Prefer compact microscopy-like panels over leftover composite strips.
         panels = sorted(
             panels,
-            key=lambda im: (abs((im.size[0] / max(1, im.size[1])) - 1.0), -(im.size[0] * im.size[1])),
+            key=lambda im: (region_kind(im) != "chart_or_label", im.size[0] * im.size[1]),
+            reverse=True,
         )[:MAX_PANELS_PER_FIGURE]
     return panels
+
+
+def region_kind(image: Image.Image) -> str:
+    """Classify chart/label regions versus continuous-tone microscopy/blot/photo."""
+    gray = gray_array(image)
+    # Ignore outer margins so fluorescence panels with white padding are not treated as charts.
+    h, w = gray.shape
+    inner = gray[int(0.08 * h) : max(int(0.08 * h) + 1, int(0.92 * h)), int(0.08 * w) : max(int(0.08 * w) + 1, int(0.92 * w))]
+    white = float((inner > 240).mean())
+    black = float((inner < 25).mean())
+    # Charts and text labels are mostly blank canvas with sparse ink.
+    if white >= 0.58 and black < 0.25:
+        return "chart_or_label"
+    if black >= 0.30:
+        return "fluorescence"
+    return "continuous"
+
+
+def ela_region_ok(image: Image.Image) -> bool:
+    """ELA is meaningful on continuous-tone photos, blots, and bright-field microscopy."""
+    if region_kind(image) != "continuous":
+        return False
+    gray = gray_array(image)
+    if float((gray < 30).mean()) >= 0.28:
+        return False
+    if float(np.median(gray)) < 45:
+        return False
+    mid = float(((gray > 35) & (gray < 235)).mean())
+    return mid >= 0.28
 
 
 def _pixmap_to_image(pix: Any) -> Image.Image:
@@ -699,28 +819,11 @@ def extract_pdf_images(
     else:
         raise RuntimeError("Neither pymupdf nor pypdf is available for PDF image extraction.")
 
-    # Split composite figures into candidate panels, then split wide row bands once more.
+    # Recursively split composite figures on light or dark gutters.
     panels: list[ExtractedImage] = []
     for item in extracted:
         image = load_image(item.path)
-        first_pass = split_panels(image)
-        collected: list[Image.Image] = []
-        for panel in first_pass:
-            nested = split_panels(panel)
-            if nested:
-                collected.extend(nested)
-            else:
-                collected.append(panel)
-        collected = [
-            panel
-            for panel in collected
-            if min(panel.size) >= MIN_PANEL_SIDE and is_informative(panel, min_side=MIN_PANEL_SIDE)
-        ]
-        if len(collected) > MAX_PANELS_PER_FIGURE:
-            collected = sorted(
-                collected,
-                key=lambda im: (abs((im.size[0] / max(1, im.size[1])) - 1.0), -(im.size[0] * im.size[1])),
-            )[:MAX_PANELS_PER_FIGURE]
+        collected = split_panels(image)
         for idx, panel in enumerate(collected, start=1):
             panel_id = f"{item.image_id}_panel{idx}"
             dest = image_dir / f"{panel_id}.png"
@@ -748,9 +851,30 @@ def save_comparison_sheet(
     dest: Path,
     title: str,
     heatmap: np.ndarray | None = None,
+    bbox_a: list[float] | None = None,
+    bbox_b: list[float] | None = None,
+    points_a: list[list[float]] | None = None,
+    points_b: list[list[float]] | None = None,
 ) -> Path:
-    a = _to_rgb(image_a)
-    b = _to_rgb(image_b)
+    # Copy before drawing so cached screening images stay unchanged for later ELA checks.
+    a = _to_rgb(image_a).copy()
+    b = _to_rgb(image_b).copy()
+    if bbox_a:
+        draw_a = ImageDraw.Draw(a)
+        draw_a.rectangle(tuple(bbox_a), outline=(220, 30, 30), width=max(2, a.width // 120))
+    if bbox_b:
+        draw_b = ImageDraw.Draw(b)
+        draw_b.rectangle(tuple(bbox_b), outline=(220, 30, 30), width=max(2, b.width // 120))
+    if points_a:
+        draw_a = ImageDraw.Draw(a)
+        radius = max(2, a.width // 140)
+        for x, y in points_a[:80]:
+            draw_a.ellipse((x - radius, y - radius, x + radius, y + radius), outline=(30, 90, 220), width=2)
+    if points_b:
+        draw_b = ImageDraw.Draw(b)
+        radius = max(2, b.width // 140)
+        for x, y in points_b[:80]:
+            draw_b.ellipse((x - radius, y - radius, x + radius, y + radius), outline=(30, 90, 220), width=2)
     height = 220
     a = a.resize((max(1, int(a.width * height / a.height)), height), Image.Resampling.LANCZOS)
     b = b.resize((max(1, int(b.width * height / b.height)), height), Image.Resampling.LANCZOS)
@@ -791,6 +915,501 @@ def save_ela_heatmap(image: Image.Image, ela: np.ndarray, dest: Path) -> Path:
     return dest
 
 
+_FEATURE_DETECTOR: Any = None
+_FEATURE_NORM: int | None = None
+
+
+def _create_feature_detector() -> tuple[Any, int] | tuple[None, None]:
+    global _FEATURE_DETECTOR, _FEATURE_NORM
+    if not HAS_CV2:
+        return None, None
+    if _FEATURE_DETECTOR is not None and _FEATURE_NORM is not None:
+        return _FEATURE_DETECTOR, _FEATURE_NORM
+    if hasattr(cv2, "SIFT_create"):
+        _FEATURE_DETECTOR, _FEATURE_NORM = cv2.SIFT_create(nfeatures=FEATURE_NFEATURES), cv2.NORM_L2
+    elif hasattr(cv2, "AKAZE_create"):
+        _FEATURE_DETECTOR, _FEATURE_NORM = cv2.AKAZE_create(), cv2.NORM_HAMMING
+    else:
+        _FEATURE_DETECTOR, _FEATURE_NORM = cv2.ORB_create(nfeatures=FEATURE_NFEATURES), cv2.NORM_HAMMING
+    return _FEATURE_DETECTOR, _FEATURE_NORM
+
+
+def extract_local_features(image: Image.Image) -> dict[str, Any] | None:
+    detector, norm = _create_feature_detector()
+    if detector is None:
+        return None
+    gray = np.asarray(ImageOps.grayscale(_to_rgb(image)), dtype=np.uint8)
+    max_side = max(gray.shape)
+    # Small microscopy panels need an upsample so SIFT can lock onto partial overlaps.
+    if max_side < 420:
+        scale = 420.0 / max_side
+    else:
+        scale = min(1.0, FEATURE_MAX_SIDE / max_side)
+    if abs(scale - 1.0) > 1e-3:
+        gray = cv2.resize(
+            gray,
+            (max(32, int(gray.shape[1] * scale)), max(32, int(gray.shape[0] * scale))),
+            interpolation=cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA,
+        )
+    # Contrast-limited enhancement helps dark fluorescence panels yield stable keypoints.
+    if float(np.median(gray)) < 60:
+        gray = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8)).apply(gray)
+    keypoints, descriptors = detector.detectAndCompute(gray, None)
+    if descriptors is None or keypoints is None or len(keypoints) < 8:
+        return {"keypoints": [], "descriptors": None, "shape": gray.shape, "norm": norm, "scale": scale}
+    return {
+        "keypoints": keypoints,
+        "descriptors": descriptors,
+        "shape": gray.shape,
+        "norm": norm,
+        "scale": scale,
+    }
+
+
+def _ransac_inlier_mask(src: np.ndarray, dst: np.ndarray) -> np.ndarray | None:
+    """Keep the stronger of homography and affine RANSAC consensus sets."""
+    best_mask = None
+    best_count = 0
+    estimators = []
+    try:
+        _H, mask_h = cv2.findHomography(src, dst, cv2.RANSAC, 4.0)
+        estimators.append(mask_h)
+        if mask_h is not None and int(mask_h.sum()) >= FEATURE_MIN_INLIERS:
+            return mask_h
+    except cv2.error:
+        pass
+    try:
+        _A, mask_a = cv2.estimateAffine2D(src, dst, method=cv2.RANSAC, ransacReprojThreshold=4.0)
+        estimators.append(mask_a)
+    except cv2.error:
+        pass
+    try:
+        _P, mask_p = cv2.estimateAffinePartial2D(src, dst, method=cv2.RANSAC, ransacReprojThreshold=4.0)
+        estimators.append(mask_p)
+    except cv2.error:
+        pass
+    for mask in estimators:
+        if mask is None:
+            continue
+        count = int(mask.sum())
+        if count > best_count:
+            best_mask = mask
+            best_count = count
+    return best_mask
+
+
+def _match_feature_sets(feat_a: dict[str, Any], feat_b: dict[str, Any]) -> dict[str, Any]:
+    empty = {"good": 0, "inliers": 0, "spread": 0.0, "bbox_a": None, "bbox_b": None, "points_a": [], "points_b": []}
+    if not feat_a or not feat_b or feat_a.get("descriptors") is None or feat_b.get("descriptors") is None:
+        return empty
+    matcher = cv2.BFMatcher(feat_a["norm"])
+    try:
+        pairs = matcher.knnMatch(feat_a["descriptors"], feat_b["descriptors"], k=2)
+    except cv2.error:
+        return empty
+    good = []
+    for pair in pairs:
+        if len(pair) < 2:
+            continue
+        m, n = pair
+        if m.distance < 0.75 * n.distance:
+            good.append(m)
+    if len(good) < 8:
+        return {**empty, "good": len(good)}
+    src = np.float32([feat_a["keypoints"][m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
+    dst = np.float32([feat_b["keypoints"][m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
+    mask = _ransac_inlier_mask(src, dst)
+    if mask is None:
+        return {**empty, "good": len(good)}
+    inlier_idx = [i for i, flag in enumerate(mask.ravel()) if flag]
+    if not inlier_idx:
+        return {**empty, "good": len(good)}
+    pts_a = src[inlier_idx].reshape(-1, 2)
+    pts_b = dst[inlier_idx].reshape(-1, 2)
+    span_x = float(np.ptp(pts_a[:, 0]))
+    span_y = float(np.ptp(pts_a[:, 1]))
+    # Reject matches collapsed onto a line of repeated labels, axes, or tick marks.
+    if span_x < 12 or span_y < 12:
+        return {**empty, "good": len(good), "inliers": len(inlier_idx)}
+    spread = span_x * span_y
+    # Map boxes and points back toward the screening-image scale.
+    scale_a = float(feat_a.get("scale") or 1.0)
+    scale_b = float(feat_b.get("scale") or 1.0)
+    bbox_a = [float(pts_a[:, 0].min() / scale_a), float(pts_a[:, 1].min() / scale_a), float(pts_a[:, 0].max() / scale_a), float(pts_a[:, 1].max() / scale_a)]
+    bbox_b = [float(pts_b[:, 0].min() / scale_b), float(pts_b[:, 1].min() / scale_b), float(pts_b[:, 0].max() / scale_b), float(pts_b[:, 1].max() / scale_b)]
+    return {
+        "good": len(good),
+        "inliers": len(inlier_idx),
+        "spread": spread,
+        "bbox_a": bbox_a,
+        "bbox_b": bbox_b,
+        "points_a": (pts_a / scale_a).tolist(),
+        "points_b": (pts_b / scale_b).tolist(),
+    }
+
+
+def color_profile_distance(image_a: Image.Image, image_b: Image.Image) -> float:
+    """L1 distance between normalized RGB mean profiles. Channel composites differ here."""
+    def _profile(image: Image.Image) -> np.ndarray:
+        mean = np.asarray(_to_rgb(image).resize((48, 48), Image.Resampling.BILINEAR), dtype=np.float32).mean(axis=(0, 1))
+        return mean / (float(mean.sum()) + 1e-6)
+
+    return float(np.abs(_profile(image_a) - _profile(image_b)).sum())
+
+
+def channel_profile_distance(image_a: Image.Image, image_b: Image.Image) -> float:
+    """Compare fluorescence channel balance on non-background pixels."""
+    def _profile(image: Image.Image) -> np.ndarray:
+        rgb = np.asarray(_to_rgb(image).resize((64, 64), Image.Resampling.BILINEAR), dtype=np.float32)
+        mask = rgb.max(axis=2) > 28
+        mean = rgb[mask].mean(axis=0) if int(mask.sum()) >= 20 else rgb.mean(axis=(0, 1))
+        return mean / (float(mean.sum()) + 1e-6)
+
+    return float(np.abs(_profile(image_a) - _profile(image_b)).sum())
+
+
+def appearance_compatible(
+    image_a: Image.Image,
+    image_b: Image.Image,
+    kind_a: str | None = None,
+    kind_b: str | None = None,
+) -> bool:
+    """Reject same-structure images whose color channels do not agree."""
+    kind_a = kind_a or region_kind(image_a)
+    kind_b = kind_b or region_kind(image_b)
+    if kind_a == "fluorescence" and kind_b == "fluorescence":
+        return channel_profile_distance(image_a, image_b) <= 0.22
+    return color_profile_distance(image_a, image_b) <= 0.28
+
+
+def gray_thumb_vector(image: Image.Image) -> np.ndarray:
+    return gray_array(_to_rgb(image).resize((32, 32), Image.Resampling.BILINEAR)).ravel()
+
+
+def gray_thumb_correlation(
+    image_a: Image.Image,
+    image_b: Image.Image,
+    thumb_a: np.ndarray | None = None,
+    thumbs_b: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+) -> float:
+    """Coarse grayscale correlation, including flips, for reuse prefiltering."""
+    a = thumb_a if thumb_a is not None else gray_thumb_vector(image_a)
+    if thumbs_b is None:
+        thumbs_b = (
+            gray_thumb_vector(image_b),
+            gray_thumb_vector(ImageOps.mirror(_to_rgb(image_b))),
+            gray_thumb_vector(ImageOps.flip(_to_rgb(image_b))),
+        )
+    best = -1.0
+    for b in thumbs_b:
+        if a.std() < 1e-6 or b.std() < 1e-6:
+            continue
+        best = max(best, float(np.corrcoef(a, b)[0, 1]))
+    return best
+
+
+def is_low_saturation(image: Image.Image) -> bool:
+    rgb = np.asarray(_to_rgb(image), dtype=np.float32)
+    return float((rgb.max(axis=2) - rgb.min(axis=2)).mean()) < 8.0
+
+
+def cheap_appearance_score(image_a: Image.Image, image_b: Image.Image) -> float:
+    """Fast color-histogram correlation used to skip unrelated feature matches."""
+    a = np.asarray(_to_rgb(image_a).resize((48, 48), Image.Resampling.BILINEAR), dtype=np.float32)
+    b = np.asarray(_to_rgb(image_b).resize((48, 48), Image.Resampling.BILINEAR), dtype=np.float32)
+    scores = []
+    for src in (b, np.asarray(ImageOps.mirror(_to_rgb(image_b)).resize((48, 48), Image.Resampling.BILINEAR), dtype=np.float32)):
+        corr = []
+        for c in range(3):
+            ha, _ = np.histogram(a[..., c], bins=16, range=(0, 255), density=True)
+            hb, _ = np.histogram(src[..., c], bins=16, range=(0, 255), density=True)
+            if ha.std() < 1e-6 or hb.std() < 1e-6:
+                corr.append(0.0)
+            else:
+                corr.append(float(np.corrcoef(ha, hb)[0, 1]))
+        scores.append(float(np.mean(corr)))
+    return max(scores)
+
+
+def _cached_features(cache: dict[str, Any] | None, key: str, image: Image.Image) -> dict[str, Any] | None:
+    if cache is not None and cache.get(key) is not None:
+        return cache[key]
+    feat = extract_local_features(image)
+    if cache is not None:
+        cache[key] = feat
+    return feat
+
+
+def _unmap_flipped_geometry(match: dict[str, Any], transform: str, size: tuple[int, int]) -> dict[str, Any]:
+    """Map boxes and points from a flipped copy back onto the original panel."""
+    if transform == "identity" or not match.get("bbox_b"):
+        return match
+    width, height = size
+    box = match["bbox_b"]
+    points = match.get("points_b") or []
+    mapped = dict(match)
+    if transform == "flipH":
+        mapped["bbox_b"] = [width - box[2], box[1], width - box[0], box[3]]
+        mapped["points_b"] = [[width - 1 - point[0], point[1]] for point in points]
+    elif transform == "flipV":
+        mapped["bbox_b"] = [box[0], height - box[3], box[2], height - box[1]]
+        mapped["points_b"] = [[point[0], height - 1 - point[1]] for point in points]
+    return mapped
+
+
+def _comparison_image(image_b: Image.Image, transform: str) -> Image.Image:
+    if transform == "flipH":
+        return ImageOps.mirror(image_b)
+    if transform == "flipV":
+        return ImageOps.flip(image_b)
+    return image_b
+
+
+def _warped_overlap_score(
+    image_a: Image.Image,
+    image_b: Image.Image,
+    match: dict[str, Any],
+) -> tuple[float | None, list[float] | None, list[float] | None]:
+    """Warp B onto A with the inlier homography and score only the overlapping field."""
+    if not HAS_CV2:
+        return None, None, None
+    points_a = match.get("points_a") or []
+    points_b = match.get("points_b") or []
+    if len(points_a) < 8 or len(points_b) < 8:
+        return None, None, None
+    src = np.float32(points_b).reshape(-1, 1, 2)
+    dst = np.float32(points_a).reshape(-1, 1, 2)
+    try:
+        homography, _mask = cv2.findHomography(src, dst, cv2.RANSAC, 4.0)
+    except cv2.error:
+        return None, None, None
+    if homography is None:
+        return None, None, None
+    array_a = np.asarray(_to_rgb(image_a))
+    array_b = np.asarray(_to_rgb(image_b))
+    warped = cv2.warpPerspective(array_b, homography, (array_a.shape[1], array_a.shape[0]))
+    valid = cv2.warpPerspective(
+        np.full(array_b.shape[:2], 255, dtype=np.uint8),
+        homography,
+        (array_a.shape[1], array_a.shape[0]),
+    ) > 127
+    if float(valid.mean()) < 0.04:
+        return None, None, None
+    ys, xs = np.where(valid)
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    if min(y1 - y0, x1 - x0) < 16:
+        return None, None, None
+    crop_a = Image.fromarray(array_a[y0:y1, x0:x1])
+    crop_w = Image.fromarray(warped[y0:y1, x0:x1])
+    score = ssim_score(
+        gray_array(_downscale_for_screening(crop_a, max_side=160)),
+        gray_array(_downscale_for_screening(crop_w, max_side=160)),
+    )
+    bbox_a = [float(x0), float(y0), float(x1), float(y1)]
+    bbox_b = match.get("bbox_b")
+    try:
+        inverse = np.linalg.inv(homography)
+        corners = np.float32([[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).reshape(-1, 1, 2)
+        mapped = cv2.perspectiveTransform(corners, inverse).reshape(-1, 2)
+        bbox_b = [
+            float(np.clip(mapped[:, 0].min(), 0, image_b.size[0])),
+            float(np.clip(mapped[:, 1].min(), 0, image_b.size[1])),
+            float(np.clip(mapped[:, 0].max(), 0, image_b.size[0])),
+            float(np.clip(mapped[:, 1].max(), 0, image_b.size[1])),
+        ]
+    except np.linalg.LinAlgError:
+        pass
+    return float(score), bbox_a, bbox_b
+
+
+def _box_agrees_with_inliers(warp_box: list[float], inlier_box: list[float]) -> bool:
+    """Keep a warped box only when it overlaps the inlier region and is not wildly larger."""
+    ix0, iy0, ix1, iy1 = inlier_box
+    wx0, wy0, wx1, wy1 = warp_box
+    overlap_w = max(0.0, min(ix1, wx1) - max(ix0, wx0))
+    overlap_h = max(0.0, min(iy1, wy1) - max(iy0, wy0))
+    inlier_area = max(1.0, (ix1 - ix0) * (iy1 - iy0))
+    warp_area = max(1.0, (wx1 - wx0) * (wy1 - wy0))
+    if overlap_w * overlap_h < 0.35 * inlier_area:
+        return False
+    return warp_area <= 2.5 * inlier_area
+
+
+def _local_crop_ssim(image_a: Image.Image, image_b: Image.Image, match: dict[str, Any], transform: str) -> float | None:
+    crop_a = image_a.crop(tuple(int(v) for v in match["bbox_a"]))
+    crop_b = image_b.crop(tuple(int(v) for v in match["bbox_b"]))
+    if transform == "flipH":
+        crop_b = ImageOps.mirror(crop_b)
+    elif transform == "flipV":
+        crop_b = ImageOps.flip(crop_b)
+    if min(crop_a.size) < 16 or min(crop_b.size) < 16:
+        return None
+    target = gray_array(_downscale_for_screening(crop_a, max_side=160))
+    other = gray_array(_downscale_for_screening(crop_b, max_side=160))
+    return ssim_score(target, other)
+
+
+def _accept_feature_match(
+    image_a: Image.Image,
+    image_b: Image.Image,
+    match: dict[str, Any],
+    transform: str,
+    identity_inliers: int,
+) -> dict[str, Any] | None:
+    min_inliers = 16 if transform != "identity" else FEATURE_MIN_INLIERS
+    # Repeated blot lanes can produce a few coherent keypoints; demand a stronger blot consensus.
+    if is_low_saturation(image_a) and is_low_saturation(image_b):
+        min_inliers = max(min_inliers, 20)
+    if match["inliers"] < min_inliers or match["spread"] < 600:
+        return None
+    if match["good"] and match["inliers"] / max(1, match["good"]) < 0.22:
+        return None
+    # Flip calls need a clear advantage over the unflipped match.
+    if transform != "identity" and match["inliers"] < identity_inliers + 5:
+        return None
+    compare_b = _comparison_image(image_b, transform)
+    warp_score, warp_box_a, warp_box_b = _warped_overlap_score(image_a, compare_b, match)
+    match = dict(match)
+    match["inlier_bbox_a"] = match.get("bbox_a")
+    match["inlier_bbox_b"] = match.get("bbox_b")
+    # Prefer the warped overlap box only when it stays close to the inlier consensus.
+    # A loose homography can otherwise paint the whole panel or collapse to a sliver.
+    if warp_box_a and warp_box_b and match.get("bbox_a") and match.get("bbox_b"):
+        if _box_agrees_with_inliers(warp_box_a, match["bbox_a"]) and _box_agrees_with_inliers(warp_box_b, match["bbox_b"]):
+            match["bbox_a"] = warp_box_a
+            match["bbox_b"] = warp_box_b
+    mapped = _unmap_flipped_geometry(match, transform, image_b.size)
+    if mapped.get("inlier_bbox_b") and transform != "identity":
+        mapped = dict(mapped)
+        mapped["inlier_bbox_b"] = _unmap_flipped_geometry(
+            {"bbox_b": mapped["inlier_bbox_b"], "points_b": []},
+            transform,
+            image_b.size,
+        )["bbox_b"]
+    # Reject tiny boxes that usually come from repeated labels or scale bars.
+    # Thin overlapping tissue bands can cover less than 8% of a panel, so allow a
+    # smaller box when the geometric consensus is already strong.
+    min_area_frac = 0.04 if mapped["inliers"] >= 20 else 0.06
+    for box_key, image in (("inlier_bbox_a", image_a), ("inlier_bbox_b", image_b)):
+        box = mapped.get(box_key) or mapped.get(box_key.replace("inlier_", ""))
+        if not box:
+            return None
+        area = max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])
+        if area < min_area_frac * image.size[0] * image.size[1]:
+            return None
+    local = None
+    try:
+        local = _local_crop_ssim(image_a, image_b, mapped, transform)
+    except Exception:
+        local = None
+    # Warped overlap SSIM is the appearance check: axis-aligned boxes often miss a shifted field.
+    appearance = warp_score if warp_score is not None else local
+    if appearance is not None:
+        if is_low_saturation(image_a) and is_low_saturation(image_b):
+            min_local = 0.45
+        else:
+            min_local = 0.39
+        if appearance < min_local:
+            return None
+    return {
+        "transform": transform,
+        "inliers": mapped["inliers"],
+        "good_matches": mapped["good"],
+        "spread": round(mapped["spread"], 2),
+        "bbox_a": mapped.get("inlier_bbox_a") or mapped["bbox_a"],
+        "bbox_b": mapped.get("inlier_bbox_b") or mapped["bbox_b"],
+        "points_a": mapped.get("points_a") or [],
+        "points_b": mapped.get("points_b") or [],
+        "identity_inliers": identity_inliers,
+        "local_ssim": None if local is None else round(float(local), 4),
+        "warp_ssim": None if warp_score is None else round(float(warp_score), 4),
+    }
+
+
+def feature_overlap_match(image_a: Image.Image, image_b: Image.Image, cache_a: dict[str, Any] | None = None, cache_b: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """Detect partial overlap or flipped reuse with local features and RANSAC."""
+    if not HAS_CV2:
+        return None
+    kind_a = (cache_a or {}).get("kind") or region_kind(image_a)
+    kind_b = (cache_b or {}).get("kind") or region_kind(image_b)
+    if kind_a == "chart_or_label" or kind_b == "chart_or_label":
+        return None
+    if min(image_a.size) < 80 or min(image_b.size) < 80:
+        return None
+    # Same tissue photographed in different fluorescence channels is not reuse.
+    if not appearance_compatible(image_a, image_b, kind_a, kind_b):
+        return None
+    feat_a = _cached_features(cache_a, "feat", image_a)
+    identity_feat = _cached_features(cache_b, "feat", image_b)
+    identity = _match_feature_sets(feat_a, identity_feat)
+    accepted = _accept_feature_match(image_a, image_b, identity, "identity", identity["inliers"])
+    if accepted is not None:
+        return accepted
+    # A weak or reflected identity consensus is not enough to skip the flip check.
+    flip_variants = {
+        "flipH": _cached_features(cache_b, "feat_h", ImageOps.mirror(image_b)),
+        "flipV": _cached_features(cache_b, "feat_v", ImageOps.flip(image_b)),
+    }
+    best_flip = None
+    for name, feat in flip_variants.items():
+        candidate = _accept_feature_match(
+            image_a,
+            image_b,
+            _match_feature_sets(feat_a, feat),
+            name,
+            identity["inliers"],
+        )
+        if candidate is None:
+            continue
+        if best_flip is None or (candidate["inliers"], candidate["spread"]) > (best_flip["inliers"], best_flip["spread"]):
+            best_flip = candidate
+    return best_flip
+
+
+def _shift_match_boxes(match: dict[str, Any], origin_a: tuple[int, int], origin_b: tuple[int, int]) -> dict[str, Any]:
+    shifted = dict(match)
+    ax, ay = origin_a
+    bx, by = origin_b
+    box_a = match["bbox_a"]
+    box_b = match["bbox_b"]
+    shifted["bbox_a"] = [box_a[0] + ax, box_a[1] + ay, box_a[2] + ax, box_a[3] + ay]
+    shifted["bbox_b"] = [box_b[0] + bx, box_b[1] + by, box_b[2] + bx, box_b[3] + by]
+    shifted["points_a"] = [[point[0] + ax, point[1] + ay] for point in match.get("points_a") or []]
+    shifted["points_b"] = [[point[0] + bx, point[1] + by] for point in match.get("points_b") or []]
+    shifted["edge_fallback"] = True
+    return shifted
+
+
+def edge_overlap_match(image_a: Image.Image, image_b: Image.Image) -> dict[str, Any] | None:
+    """Match facing edges of similarly sized panels when the shared field is a narrow strip."""
+    if min(image_a.size) < 80 or min(image_b.size) < 80:
+        return None
+    width_ratio = min(image_a.size[0], image_b.size[0]) / max(image_a.size[0], image_b.size[0])
+    height_ratio = min(image_a.size[1], image_b.size[1]) / max(image_a.size[1], image_b.size[1])
+    if width_ratio < 0.75 or height_ratio < 0.75:
+        return None
+    # Keep each facing strip at least 80 px wide so local-feature matching can run.
+    min_width = min(image_a.size[0], image_b.size[0])
+    frac = min(0.62, max(0.52, 84.0 / max(1, min_width)))
+    candidates = []
+    # Right edge of A against left edge of B, and the reverse scan direction.
+    specs = [
+        ((int(image_a.size[0] * (1.0 - frac)), 0), (0, 0)),
+        ((0, 0), (int(image_b.size[0] * (1.0 - frac)), 0)),
+    ]
+    for origin_a, origin_b in specs:
+        crop_a = image_a.crop((origin_a[0], 0, min(image_a.size[0], origin_a[0] + int(image_a.size[0] * frac)), image_a.size[1]))
+        crop_b = image_b.crop((origin_b[0], 0, min(image_b.size[0], origin_b[0] + int(image_b.size[0] * frac)), image_b.size[1]))
+        match = feature_overlap_match(crop_a, crop_b)
+        if match is None:
+            continue
+        candidates.append(_shift_match_boxes(match, origin_a, origin_b))
+    if not candidates:
+        return None
+    return max(candidates, key=lambda item: (item["inliers"], item["spread"]))
+
+
 def compare_image_pair(
     item_a: ExtractedImage,
     item_b: ExtractedImage,
@@ -810,6 +1429,12 @@ def compare_image_pair(
     image_b = cache.get(item_b.image_id, {}).get("image") or load_image(item_b.path)
     if not is_informative(image_a) or not is_informative(image_b):
         return None
+    kind_a = cache.get(item_a.image_id, {}).get("kind") or region_kind(image_a)
+    kind_b = cache.get(item_b.image_id, {}).get("kind") or region_kind(image_b)
+    if kind_a == "chart_or_label" or kind_b == "chart_or_label":
+        return None
+    if min(image_a.size) < 80 or min(image_b.size) < 80:
+        return None
 
     exact = item_a.sha256 == item_b.sha256
     bundle_a = cache.get(item_a.image_id, {}).get("hashes") or hash_bundle(image_a)
@@ -822,7 +1447,10 @@ def compare_image_pair(
         aligned = best_aligned_ssim(image_a, image_b)
     ssim_hit = aligned["ssim"] >= SSIM_MATCH
     # Perceptual hashes can collide on similarly composed figures; require SSIM support.
-    hash_hit = hash_close and aligned["ssim"] >= 0.75
+    # Similar grayscale structure across fluorescence channels is not reuse.
+    appearance_ok = appearance_compatible(image_a, image_b, kind_a, kind_b)
+    hash_hit = hash_close and aligned["ssim"] >= 0.75 and appearance_ok
+    ssim_hit = ssim_hit and appearance_ok
     ncc = {"ncc": -1.0}
     orb = None
     crop_hit = False
@@ -888,7 +1516,7 @@ def analyze_images(
         image = load_image(item.path)
         if not is_informative(image):
             continue
-        cache[item.image_id] = {"image": image, "hashes": hash_bundle(image)}
+        cache[item.image_id] = {"image": image, "hashes": hash_bundle(image), "kind": region_kind(image)}
         informative.append(item)
     promising_pairs = 0
     compared_pairs = 0
@@ -897,7 +1525,14 @@ def analyze_images(
             compared_pairs += 1
             if item_a.parent_id == item_b.image_id or item_b.parent_id == item_a.image_id:
                 continue
-            if not pair_is_promising(item_a, item_b, cache):
+            if cache[item_a.image_id]["kind"] == "chart_or_label" or cache[item_b.image_id]["kind"] == "chart_or_label":
+                continue
+            if min(cache[item_a.image_id]["image"].size) < 80 or min(cache[item_b.image_id]["image"].size) < 80:
+                continue
+            hashes = min_hash_distance(cache[item_a.image_id]["hashes"], cache[item_b.image_id]["hashes"])
+            exact = item_a.sha256 == item_b.sha256
+            # Hash/SSIM handles near-duplicates; local features handle crops, overlaps, and flips.
+            if not exact and hashes["phash"] > PHASH_PREFILTER and hashes["dhash"] > DHASH_PREFILTER:
                 continue
             promising_pairs += 1
             pair = compare_image_pair(item_a, item_b, cache=cache)
@@ -929,8 +1564,140 @@ def analyze_images(
                 )
             )
 
+    # Local-feature pass catches partial overlaps and flipped panels that hashes miss.
+    feature_items = []
+    if HAS_CV2:
+        for item in informative:
+            image = cache[item.image_id]["image"]
+            kind = cache[item.image_id]["kind"]
+            if kind == "chart_or_label" or min(image.size) < 80:
+                continue
+            if item.source == "page_render":
+                continue
+            # Prefer split panels; whole composites are matched only when splitting failed.
+            has_panels = any(other.parent_id == item.image_id for other in informative)
+            if item.source != "panel" and has_panels:
+                continue
+            cache[item.image_id]["feat"] = extract_local_features(image)
+            # Flip copies are matched only after an identity check fails, but caching them
+            # once avoids re-extracting SIFT features inside the pair loop.
+            cache[item.image_id]["feat_h"] = extract_local_features(ImageOps.mirror(image))
+            cache[item.image_id]["feat_v"] = extract_local_features(ImageOps.flip(image))
+            cache[item.image_id]["thumb"] = gray_thumb_vector(image)
+            cache[item.image_id]["thumbs_flip"] = (
+                cache[item.image_id]["thumb"],
+                gray_thumb_vector(ImageOps.mirror(image)),
+                gray_thumb_vector(ImageOps.flip(image)),
+            )
+            feature_items.append(item)
+    already = {(p["image_a"], p["image_b"]) for p in reuse_pairs} | {(p["image_b"], p["image_a"]) for p in reuse_pairs}
+    candidate_pairs: list[tuple[ExtractedImage, ExtractedImage]] = []
+    for i, item_a in enumerate(feature_items):
+        for item_b in feature_items[i + 1 :]:
+            if item_a.parent_id == item_b.image_id or item_b.parent_id == item_a.image_id:
+                continue
+            if (item_a.image_id, item_b.image_id) in already:
+                continue
+            same_parent = bool(item_a.parent_id) and item_a.parent_id == item_b.parent_id
+            image_a = cache[item_a.image_id]["image"]
+            image_b = cache[item_b.image_id]["image"]
+            # Partial overlaps can shift the shared field, so sibling panels use a lower coarse gate.
+            gray_floor = 0.22 if same_parent else 0.40
+            gray = gray_thumb_correlation(
+                image_a,
+                image_b,
+                cache[item_a.image_id].get("thumb"),
+                cache[item_b.image_id].get("thumbs_flip"),
+            )
+            if gray < gray_floor:
+                continue
+            if not appearance_compatible(
+                image_a,
+                image_b,
+                cache[item_a.image_id]["kind"],
+                cache[item_b.image_id]["kind"],
+            ):
+                continue
+            candidate_pairs.append((item_a, item_b))
+
+    def _match_candidate(pair_items: tuple[ExtractedImage, ExtractedImage]) -> tuple[ExtractedImage, ExtractedImage, dict[str, Any] | None]:
+        item_a, item_b = pair_items
+        match = feature_overlap_match(
+            cache[item_a.image_id]["image"],
+            cache[item_b.image_id]["image"],
+            cache[item_a.image_id],
+            cache[item_b.image_id],
+        )
+        return item_a, item_b, match
+
+    workers = min(4, max(1, os.cpu_count() or 1))
+    if HAS_CV2 and workers > 1 and len(candidate_pairs) > 8:
+        previous_threads = cv2.getNumThreads()
+        cv2.setNumThreads(1)
+        try:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                matched = list(pool.map(_match_candidate, candidate_pairs))
+        finally:
+            cv2.setNumThreads(previous_threads)
+    else:
+        matched = [_match_candidate(pair_items) for pair_items in candidate_pairs]
+
+    for item_a, item_b, match in matched:
+        if not match:
+            continue
+        kind = "flipped_partial_overlap" if match["transform"] != "identity" else "local_feature_overlap"
+        pair = {
+            "image_a": item_a.image_id,
+            "image_b": item_b.image_id,
+            "page_a": item_a.page,
+            "page_b": item_b.page,
+            "kind": kind,
+            "severity": "high" if match["inliers"] >= 24 else "medium",
+            "feature_match": match,
+            "note": "Candidate local-feature overlap/flip; visual inspection required.",
+        }
+        sheet = compare_dir / f"{item_a.image_id}__{item_b.image_id}.png"
+        save_comparison_sheet(
+            cache[item_a.image_id]["image"],
+            cache[item_b.image_id]["image"],
+            sheet,
+            title=f"{item_a.image_id} vs {item_b.image_id} | {kind} | inliers {match['inliers']}",
+            bbox_a=match.get("bbox_a"),
+            bbox_b=match.get("bbox_b"),
+            points_a=match.get("points_a"),
+            points_b=match.get("points_b"),
+        )
+        pair["comparison_sheet"] = str(sheet)
+        reuse_pairs.append(pair)
+        artifacts.append(str(sheet))
+        findings.append(
+            finding(
+                finding_id=f"reuse-{len(reuse_pairs)}",
+                dimension=1,
+                finding_type="image_reuse",
+                severity=pair["severity"],
+                summary=(
+                    f"Candidate local-feature overlap between {item_a.image_id} and {item_b.image_id} "
+                    f"({pair['kind']}; inliers {pair['feature_match']['inliers']}, transform {pair['feature_match']['transform']})."
+                ),
+                location=f"page {item_a.page} / page {item_b.page}",
+                evidence=pair,
+                artifacts=[str(sheet), str(item_a.path), str(item_b.path)],
+            )
+        )
+
     for item in informative:
         image = cache[item.image_id]["image"]
+        kind = cache[item.image_id].get("kind") or region_kind(image)
+        cache[item.image_id]["kind"] = kind
+        # ELA on charts, labels, fluorescence rings, and multi-panel composites is noisy.
+        if item.source in {"embedded", "page_render"}:
+            continue
+        if not ela_region_ok(image):
+            continue
+        # Tiny fragments create unstable ELA spikes.
+        if min(image.size) < 120:
+            continue
         ela = ela_score(image)
         seams = seam_discontinuity(image) if ela["flagged"] else {"flagged": False, "orientation": None}
         ela_path = None
