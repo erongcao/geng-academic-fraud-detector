@@ -258,14 +258,32 @@ def parse_means(text: str) -> list[dict[str, Any]]:
     return rows
 
 
-def parse_p_values(text: str) -> list[float]:
+def parse_p_values(text: str, *, exact_only: bool = False) -> list[float]:
     values = []
     for match in P_VALUE_RE.finditer(text):
+        op = match.group("op")
+        if exact_only and "=" not in op:
+            continue
         try:
             values.append(parse_number(match.group("p")))
         except ValueError:
             continue
     return values
+
+
+def decimal_tokens(tokens: Iterable[str]) -> list[str]:
+    kept = []
+    for token in tokens:
+        cleaned = token.strip()
+        if "." not in cleaned:
+            continue
+        # Drop DOI fragments and other long dotted identifiers.
+        if cleaned.count(".") > 2:
+            continue
+        if re.fullmatch(r"10\.\d{4,9}", cleaned):
+            continue
+        kept.append(cleaned)
+    return kept
 
 
 def last_digits(numbers: Iterable[float], tokens: Iterable[str] | None = None) -> list[int]:
@@ -379,6 +397,9 @@ def p_value_clustering(p_values: list[float]) -> dict[str, Any]:
 def extract_numeric_table_from_text(text: str) -> list[list[float]]:
     rows: list[list[float]] = []
     for line in text.splitlines():
+        low = line.lower()
+        if "doi.org" in low or "pmid" in low or "http" in low:
+            continue
         tokens = NUMBER_RE.findall(line)
         if len(tokens) >= 3:
             try:
@@ -446,6 +467,8 @@ def analyze_text(
     if extra_tokens:
         tokens = extra_tokens + tokens
         values = [parse_number(t) for t in extra_tokens] + values
+    # Trailing-digit screening is meaningful for reported decimals, not every integer in a PDF.
+    digit_tokens = extra_tokens[:] if extra_tokens else decimal_tokens(tokens)
 
     grim_results = []
     for idx, row in enumerate(means, start=1):
@@ -500,7 +523,7 @@ def analyze_text(
                 )
             )
 
-    digit_result = trailing_digit_test(last_digits(values, tokens))
+    digit_result = trailing_digit_test(last_digits(values, digit_tokens))
     if digit_result.get("flagged"):
         findings.append(
             finding(
@@ -552,7 +575,7 @@ def analyze_text(
             )
         )
 
-    cluster = p_value_clustering(p_values)
+    cluster = p_value_clustering(parse_p_values(text, exact_only=True))
     if cluster.get("flagged"):
         findings.append(
             finding(

@@ -35,6 +35,14 @@ except ImportError:  # pragma: no cover
 
 
 DOI_RE = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Z0-9]+\b", re.IGNORECASE)
+FIGURE_DOI_RE = re.compile(r"\.(?:g|t|s|fig|table)\d+$", re.IGNORECASE)
+TITLE_SKIP = {
+    "research article",
+    "plos one",
+    "abstract",
+    "introduction",
+    "materials and methods",
+}
 PMID_RE = re.compile(r"\bPMID[:\s]*(\d{5,9})\b", re.IGNORECASE)
 YEAR_RE = re.compile(r"\b(19|20)\d{2}\b")
 USER_AGENT = "geng-academic-fraud-detector/2.0 (academic integrity screening; mailto:research@example.invalid)"
@@ -60,27 +68,68 @@ def normalize_doi(doi: str) -> str:
     return doi.rstrip(" .;,")
 
 
+def repair_broken_dois(text: str) -> str:
+    """Rejoin DOIs split across PDF line breaks, e.g. '10.1371/journal.\\npone.0123'."""
+    return re.sub(
+        r"(10\.\d{4,9}/[-._;()/:A-Z0-9]*[./-])\s*\n\s*([A-Za-z0-9])",
+        r"\1\2",
+        text or "",
+        flags=re.IGNORECASE,
+    )
+
+
+def is_plausible_doi(doi: str) -> bool:
+    if FIGURE_DOI_RE.search(doi):
+        return False
+    if "/" not in doi:
+        return False
+    suffix = doi.split("/", 1)[1]
+    if len(suffix) < 4:
+        return False
+    # Truncated prefixes such as 10.1371/journal are not usable work DOIs.
+    if suffix.lower() in {"journal", "journal.pone", "nature", "science"}:
+        return False
+    return True
+
+
 def parse_identifiers(text: str) -> dict[str, Any]:
-    dois = []
+    repaired = repair_broken_dois(text or "")
+    raw_dois = []
     seen = set()
-    for match in DOI_RE.findall(text or ""):
+    for match in DOI_RE.findall(repaired):
         doi = normalize_doi(match)
         key = doi.lower()
         if key not in seen:
             seen.add(key)
-            dois.append(doi)
+            raw_dois.append(doi)
+    plausible = [doi for doi in raw_dois if is_plausible_doi(doi)]
+    dois = []
+    for doi in plausible:
+        # Drop truncated prefixes when a longer plausible DOI with the same stem is present.
+        if any(other.lower().startswith(doi.lower()) and other.lower() != doi.lower() for other in plausible):
+            continue
+        dois.append(doi)
     pmids = []
     seen_pmid = set()
-    for pmid in PMID_RE.findall(text or ""):
+    for pmid in PMID_RE.findall(repaired):
         if pmid not in seen_pmid:
             seen_pmid.add(pmid)
             pmids.append(pmid)
-    years = [int(y) for y in YEAR_RE.findall(text or "")]
+    years = [int(y) for y in YEAR_RE.findall(repaired)]
     title = None
-    for line in (text or "").splitlines():
-        stripped = line.strip()
-        if 12 <= len(stripped) <= 240 and not stripped.lower().startswith("doi"):
+    lines = [line.strip() for line in repaired.splitlines() if line.strip()]
+    for idx, stripped in enumerate(lines):
+        low = stripped.lower()
+        if low in TITLE_SKIP or low.startswith("doi") or low.startswith("http"):
+            continue
+        if 20 <= len(stripped) <= 240 and not stripped.isupper():
             title = stripped
+            # PLOS titles often wrap onto the next line.
+            if idx + 1 < len(lines) and 8 <= len(lines[idx + 1]) <= 80 and not lines[idx + 1].lower().startswith("http"):
+                nxt = lines[idx + 1]
+                if not nxt[0].isdigit() and "department" not in nxt.lower() and "@" not in nxt:
+                    if len(title) < 80:
+                        title = f"{title} {nxt}"
             break
     return {"dois": dois, "pmids": pmids, "years": years[:12], "title_guess": title}
 
@@ -104,7 +153,15 @@ class HttpClient:
         except requests.RequestException as exc:
             return {"ok": False, "error": f"network: {exc}", "url": url}
         if response.status_code == 429:
-            return {"ok": False, "error": "rate_limited", "status": 429, "url": url}
+            retry_after = response.headers.get("Retry-After")
+            wait_s = float(retry_after) if retry_after and retry_after.isdigit() else 1.5
+            time.sleep(min(wait_s, 4.0))
+            try:
+                response = self.session.get(url, params=params, timeout=self.timeout)
+            except requests.RequestException as exc:
+                return {"ok": False, "error": f"network: {exc}", "url": url}
+            if response.status_code == 429:
+                return {"ok": False, "error": "rate_limited", "status": 429, "url": url}
         if response.status_code >= 400:
             return {"ok": False, "error": f"http_{response.status_code}", "status": response.status_code, "url": url}
         try:
@@ -136,7 +193,7 @@ def query_crossref(doi: str, client: HttpClient) -> dict[str, Any]:
     if not result.get("ok"):
         return {"doi": doi, "ok": False, "error": result.get("error"), "source": "crossref"}
     message = result["data"].get("message", {})
-    updates = message.get("update-to") or []
+    updates = list(message.get("update-to") or []) + list(message.get("updated-by") or [])
     relations = message.get("relation") or {}
     notices = []
     for item in updates:
@@ -340,13 +397,13 @@ def analyze_literature(
 
     primary_doi = dois[0] if dois else None
     if not skip_network and http is not None:
-        for item in dois[:5]:
+        # Keep network work bounded: fully screen the paper DOI, then Crossref-check a few references.
+        for item in dois[:3]:
             crossref = query_crossref(item, http)
             records["crossref"].append(crossref)
             if not crossref.get("ok"):
                 warnings.append(f"Crossref lookup failed for {item}: {crossref.get('error')}")
-                continue
-            if crossref.get("retracted"):
+            elif crossref.get("retracted"):
                 findings.append(
                     finding(
                         finding_id=f"retraction-{item}",
@@ -370,10 +427,14 @@ def analyze_literature(
                         location=item,
                     )
                 )
-            if crossref.get("reference_dois"):
+            if item == primary_doi and crossref.get("ok") and crossref.get("reference_dois"):
                 ref_checks = check_reference_dois(crossref["reference_dois"], http)
                 records["reference_checks"].extend(ref_checks)
-                missing = [c["doi"] for c in ref_checks if not c.get("ok")]
+                missing = [
+                    c["doi"]
+                    for c in ref_checks
+                    if (not c.get("ok")) and c.get("error") not in {"rate_limited", "timeout"}
+                ]
                 if missing:
                     findings.append(
                         finding(
@@ -386,27 +447,30 @@ def analyze_literature(
                             location=item,
                         )
                     )
-            pubmed = query_pubmed_by_doi(item, http)
-            records["pubmed"].append(pubmed)
-            if pubmed.get("ok") is False:
-                warnings.append(f"PubMed lookup failed for {item}: {pubmed.get('error')}")
-            timeline = timeline_check(crossref, pubmed if pubmed.get("ok") else None, parsed.get("years") or [])
-            records["timeline"].append({"doi": item, **timeline})
-            if timeline.get("flagged"):
-                findings.append(
-                    finding(
-                        finding_id=f"timeline-{item}",
-                        dimension=5,
-                        finding_type="publication_timeline",
-                        severity="low",
-                        summary="; ".join(timeline["flags"]),
-                        evidence=timeline,
-                        location=item,
+            pubmed = {"ok": True, "found": False, "doi": item, "source": "pubmed"}
+            if item == primary_doi:
+                pubmed = query_pubmed_by_doi(item, http)
+                records["pubmed"].append(pubmed)
+                if pubmed.get("ok") is False:
+                    warnings.append(f"PubMed lookup failed for {item}: {pubmed.get('error')}")
+            if crossref.get("ok"):
+                timeline = timeline_check(crossref, pubmed if pubmed.get("ok") else None, parsed.get("years") or [])
+                records["timeline"].append({"doi": item, **timeline})
+                if timeline.get("flagged"):
+                    findings.append(
+                        finding(
+                            finding_id=f"timeline-{item}",
+                            dimension=5,
+                            finding_type="publication_timeline",
+                            severity="low",
+                            summary="; ".join(timeline["flags"]),
+                            evidence=timeline,
+                            location=item,
+                        )
                     )
-                )
-            if not authors and crossref.get("authors"):
+            if item == primary_doi and not authors and crossref.get("authors"):
                 authors = crossref["authors"][:3]
-            time.sleep(0.1)
+            time.sleep(0.05)
 
         for item in pmids[:3]:
             if any(rec.get("pmid") == item for rec in records["pubmed"] if isinstance(rec, dict)):
@@ -416,7 +480,7 @@ def analyze_literature(
             if summary.get("ok") is False:
                 warnings.append(f"PubMed summary failed for PMID {item}: {summary.get('error')}")
 
-        for author in authors[:3]:
+        for author in authors[:2]:
             volume = author_recent_volume(author, http)
             records["author_volume"].append(volume)
             if volume.get("ok") and volume.get("high_volume_flag"):
@@ -437,7 +501,7 @@ def analyze_literature(
                 warnings.append(f"Author volume check failed for {author}: {volume.get('error')}")
             time.sleep(0.1)
 
-    for item in dois[:5] or [None]:
+    for item in ([primary_doi] if primary_doi else [None]):
         records["pubpeer"].append(check_pubpeer(item or primary_doi, title, http, skip_network))
 
     result = module_result(

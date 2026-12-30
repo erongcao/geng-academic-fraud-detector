@@ -56,6 +56,24 @@ def test_last_digit_anomaly() -> None:
     assert any(f["type"] == "trailing_digit_anomaly" for f in result["findings"])
 
 
+def test_threshold_p_values_are_not_cluster_flags() -> None:
+    text = " ".join(["*P < 0.05."] * 8)
+    result = analyze_text(text)
+    assert not any(f["type"] == "p_value_clustering" for f in result["findings"])
+
+
+def test_integer_pdf_noise_does_not_trigger_trailing_digits() -> None:
+    text = "Pages 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 years 2014 2015 2016 2017 2018 2019 2020 2021 2022 2023"
+    result = analyze_text(text)
+    assert not any(f["type"] == "trailing_digit_anomaly" for f in result["findings"])
+
+
+def test_doi_prefixes_do_not_trigger_trailing_digits() -> None:
+    text = " ".join(["https://doi.org/10.1371/journal.pone.0313446"] * 26)
+    result = analyze_text(text)
+    assert not any(f["type"] == "trailing_digit_anomaly" for f in result["findings"])
+
+
 def test_csv_and_grim_from_text(tmp_path: Path) -> None:
     csv_path = tmp_path / "table.csv"
     csv_path.write_text("a,b\n1.0,2.0\n3.0,4.0\n5.0,6.0\n7.0,8.0\n", encoding="utf-8")

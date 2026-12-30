@@ -10,6 +10,7 @@ class FakeResponse:
         self.status_code = status_code
         self._payload = payload
         self.url = url
+        self.headers = {}
 
     def json(self) -> Any:
         if self._payload is None:
@@ -46,6 +47,17 @@ def test_parse_doi_pmid_and_pubpeer_url() -> None:
     url = pubpeer_url(parsed["dois"][0])
     assert url.startswith("https://pubpeer.com/search?q=")
     assert "10.1038" in url
+
+
+def test_parse_repairs_broken_dois_and_drops_figure_ids() -> None:
+    text = (
+        "https://doi.org/10.1371/journal.\n"
+        "pone.0313446\n"
+        "https://doi.org/10.1371/journal.pone.0313446.g001\n"
+        "10.1371/journal\n"
+    )
+    parsed = parse_identifiers(text)
+    assert parsed["dois"] == ["10.1371/journal.pone.0313446"]
 
 
 def test_skip_network_still_parses() -> None:
@@ -106,6 +118,32 @@ def test_mocked_crossref_retraction_and_pubmed() -> None:
     assert "unresolved_reference_doi" in types
     assert result["records"]["crossref"][0]["retracted"] is True
     assert result["records"]["pubmed"][0]["pmid"] == "12345678"
+
+
+def test_crossref_updated_by_retraction() -> None:
+    doi = "10.5555/updated.by.example"
+    session = FakeSession(
+        {
+            f"https://api.crossref.org/works/{doi}": FakeResponse(
+                200,
+                {
+                    "message": {
+                        "title": ["Synthetic updated-by record"],
+                        "issued": {"date-parts": [[2024, 11, 11]]},
+                        "updated-by": [{"type": "retraction", "DOI": "10.5555/retraction.notice", "label": "Retraction"}],
+                    }
+                },
+            ),
+            "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?term=10.5555/updated.by.example[doi]": FakeResponse(
+                200,
+                {"esearchresult": {"idlist": [], "count": "0"}},
+            ),
+            pubpeer_url(doi): FakeResponse(200, {}, url=pubpeer_url(doi)),
+        }
+    )
+    client = HttpClient(session=session)  # type: ignore[arg-type]
+    result = analyze_literature(doi=doi, client=client)
+    assert any(f["type"] == "retraction_notice" for f in result["findings"])
 
 
 def test_timeout_and_rate_limit_are_warnings() -> None:

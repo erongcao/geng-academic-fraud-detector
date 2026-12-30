@@ -12,6 +12,7 @@ from image_forensics import (
     ncc_overlap,
     seam_discontinuity,
     sha256_pixels,
+    split_panels,
 )
 from tests.synth import blot_with_vertical_seam, save_png, spliced_ela_image, textured_image
 
@@ -69,6 +70,22 @@ def test_unrelated_images_not_flagged(tmp_path: Path) -> None:
     b = save_png(textured_image(seed=12), tmp_path / "b.png")
     pair = compare_image_pair(_item(a, "a"), _item(b, "b"))
     assert pair is None
+
+
+def test_composite_white_background_is_not_oversplit() -> None:
+    canvas = Image.new("RGB", (640, 480), (255, 255, 255))
+    panels = [
+        textured_image(seed=31, size=(180, 140)),
+        textured_image(seed=32, size=(180, 140)),
+        textured_image(seed=33, size=(180, 140)),
+        textured_image(seed=34, size=(180, 140)),
+    ]
+    canvas.paste(panels[0], (40, 40))
+    canvas.paste(panels[1], (360, 40))
+    canvas.paste(panels[2], (40, 260))
+    canvas.paste(panels[3], (360, 260))
+    split = split_panels(canvas)
+    assert 2 <= len(split) <= 12
 
 
 def test_seam_and_ela_flags(tmp_path: Path) -> None:

@@ -152,9 +152,9 @@ def analyze_paper(
     out_dir = ensure_dir(out_dir)
     warnings: list[str] = []
 
-    image_result = analyze_images(pdf_path, out_dir / "images_module", render_pages=render_pages)
-    stats_result = analyze_stats(pdf=pdf_path, csv_path=csv_path, json_path=json_path, out_dir=out_dir / "stats_module")
     text = extract_pdf_text(pdf_path)
+    image_result = analyze_images(pdf_path, out_dir / "images_module", render_pages=render_pages)
+    stats_result = analyze_stats(text=text, csv_path=csv_path, json_path=json_path, out_dir=out_dir / "stats_module")
     lit_result = analyze_literature(text=text, skip_network=skip_network, out_dir=out_dir / "lit_module")
 
     findings = []
