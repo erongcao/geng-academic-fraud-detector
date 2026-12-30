@@ -15,6 +15,7 @@ from image_forensics import (
     edge_overlap_match,
     feature_overlap_match,
     save_comparison_sheet,
+    save_difference_overlay,
     ncc_overlap,
     region_kind,
     seam_discontinuity,
@@ -177,6 +178,21 @@ def test_label_header_is_trimmed_before_panel_review() -> None:
     trimmed = trim_label_margins(panel)
     assert trimmed.size[1] < panel.size[1]
     assert trimmed.size[1] >= 120
+
+
+def test_difference_overlay_is_black_for_identical_pixels(tmp_path: Path) -> None:
+    image = textured_image(seed=23, size=(120, 100))
+    overlay = save_difference_overlay(image, image.copy(), tmp_path / "diff.png")
+    assert Path(overlay["path"]).exists()
+    assert overlay["identical_share"] >= 0.99
+    assert overlay["mean_abs_diff"] <= 1.0
+    path_a = save_png(image, tmp_path / "a.png")
+    path_b = save_png(image.copy(), tmp_path / "b.png")
+    result = analyze_images([_item(path_a, "a"), _item(path_b, "b")], tmp_path / "out")
+    assert result["metrics"]["reuse_candidates"] >= 1
+    pair = result["reuse_pairs"][0]
+    assert pair.get("difference_overlay_path")
+    assert Path(pair["difference_overlay_path"]).exists()
 
 
 def test_comparison_sheet_does_not_mutate_source_images(tmp_path: Path) -> None:

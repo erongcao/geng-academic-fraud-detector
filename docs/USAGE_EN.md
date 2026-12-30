@@ -5,7 +5,7 @@
 ## Unified command
 
 ```bash
-python3 scripts/analyze_paper.py PAPER.pdf --out-dir OUTDIR [--skip-network] [--render-pages] [--csv TABLE.csv] [--json DATA.json]
+python3 scripts/analyze_paper.py PAPER.pdf --out-dir OUTDIR [--skip-network] [--render-pages] [--csv TABLE.csv] [--json DATA.json] [--source-data FILE ...] [--mineru-dir DIR] [--mineru-url URL]
 ```
 
 | Flag | Meaning |
@@ -15,12 +15,15 @@ python3 scripts/analyze_paper.py PAPER.pdf --out-dir OUTDIR [--skip-network] [--
 | `--skip-network` | Skip Crossref / PubMed / PubPeer requests |
 | `--render-pages` | Also render full pages, useful for scans without embedded images |
 | `--csv` / `--json` | Extra numeric tables or structured statistical input |
+| `--source-data` | One or more supplementary `.xlsx` / `.csv` files |
+| `--mineru-dir` | Already-parsed MinerU output directory with Markdown/HTML tables and images |
+| `--mineru-url` | Optional local MinerU HTTP API, for example `http://127.0.0.1:8000`. Default off. You must install and start MinerU yourself. If it is unset or unreachable, the toolkit falls back to the PDF parser. `MINERU_API_URL` is also accepted. |
 
 ## Module commands
 
 ```bash
 python3 scripts/image_forensics.py PAPER.pdf --out-dir OUTDIR [--render-pages] [--min-side 48]
-python3 scripts/stats_checker.py --pdf PAPER.pdf [--text-file T.txt] [--csv T.csv] [--json T.json] --out-dir OUTDIR
+python3 scripts/stats_checker.py --pdf PAPER.pdf [--text-file T.txt] [--csv T.csv] [--json T.json] [--source-data FILE ...] --out-dir OUTDIR
 python3 scripts/lit_checker.py --pdf PAPER.pdf [--doi DOI] [--pmid PMID] [--authors "A, B"] [--skip-network] --out-dir OUTDIR
 ```
 
@@ -36,7 +39,8 @@ Every finding carries `screening_flag: true`. A flag means “worth a human look
 - `local_feature_overlap`: local keypoints plus RANSAC geometry support a partial field-of-view overlap. The overlapping field is warped into alignment and must still look similar. Comparison sheets box the inlier region.
 - `flipped_partial_overlap`: the same local-feature check matches after a horizontal or vertical flip.
 - Same-structure panels from different fluorescence channels are not treated as reuse.
-- Open the side-by-side sheets in `comparisons/` and rule out similar composition or a legitimately shared control. Red boxes and blue points mark the matched inlier region.
+- Open the side-by-side sheets in `comparisons/` and the aligned difference images in `overlays/`. Identical overlap pixels are black; pixels outside the aligned overlap are gray. Red boxes and blue points mark the matched inlier region.
+- A same-figure pair is down-ranked only when one panel is much smaller and the aligned difference is nearly empty, which can indicate a zoomed inset.
 
 ### Image splicing
 
@@ -49,11 +53,18 @@ Every finding carries `screening_flag: true`. A flag means “worth a human look
 ### Statistics and data
 
 - `grim_inconsistency`: under an integer-scale assumption, the reported mean is incompatible with n.
+- `grimmer_inconsistency`: under an integer-scale and sample-SD assumption, the reported mean and SD are incompatible with n.
 - `p_value_mismatch`: the p-value recomputed from t/F/χ²/r disagrees with the paper, or the significance decision flips.
-- `constant_difference`: two columns differ by a nearly constant value.
+- `welch_marker_mismatch`: a Welch p-value recomputed from mean ± SD (n) disagrees with a nearby significance marker.
+- `identical_sequence` / `reordered_identical_sequence` / `near_identical_sequence`: source-data or table series repeat, including the same values in a different order.
+- `constant_difference` / `constant_ratio` / `linear_relationship`: two numeric series differ by a constant, a constant ratio, or an approximate line `y ≈ a*x + b`.
+- `sd_fixed_percent_of_mean`: reported SDs stay near a fixed percentage of the corresponding means.
+- `percent_count_mismatch` / `subgroup_count_mismatch`: Table 1 style `n (%)` values disagree with counts, or subgroup counts do not add up to the reported total n.
 - `trailing_digit_anomaly`: trailing digits depart from a uniform distribution.
 - `identical_sds`: many SDs are exactly the same.
 - `p_value_clustering`: many p-values fall in 0.04–0.05.
+- Markdown and HTML tables are parsed when present.
+- A Carlisle-style baseline balance test is not implemented.
 
 ### Literature
 

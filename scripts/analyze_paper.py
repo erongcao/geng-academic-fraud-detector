@@ -16,6 +16,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from common import DISCLAIMER, DISCLAIMER_ZH, TOOL_NAME, TOOL_VERSION, ensure_dir, utc_now_iso, write_json
 from image_forensics import analyze_pdf as analyze_images
 from lit_checker import analyze_literature, extract_pdf_text
+from mineru_ingest import resolve_mineru_inputs
 from stats_checker import analyze_inputs as analyze_stats
 
 DIMENSIONS = {
@@ -108,7 +109,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             "",
             "## 人工复核清单 / Human review checklist",
             "",
-            "- [ ] 打开 `comparisons/` 中的并排图，目视确认是否为同一图像或其变换",
+            "- [ ] 打开 `comparisons/` 中的并排图和 `overlays/` 中的对齐差分图，目视确认是否为同一图像或其变换",
             "- [ ] 核对被标记的均值、n、t/F/χ² 与原文上下文，排除排版或四舍五入造成的差异",
             "- [ ] 将 ELA / 接缝热图与原始 figure 对照，排除压缩伪影",
             "- [ ] 打开 PubPeer / Crossref / PubMed 链接，核对撤稿或更正记录",
@@ -117,7 +118,9 @@ def render_markdown(report: dict[str, Any]) -> str:
             "## 局限 / Limitations",
             "",
             "- 自动图像比对可能把相似实验构图、重复对照或压缩伪影标为候选。",
-            "- GRIM 假定底层观测为整数尺度；连续测量均值不适用。",
+            "- GRIM / GRIMMER 假定底层观测为整数尺度；连续测量均值不适用。",
+            "- Carlisle 基线均衡检验未实现，避免给出不可靠的自动结论。",
+            "- MinerU 为可选输入；未配置或不可达时回退到现有 PDF 解析。",
             "- 统计重算默认双侧检验，且依赖文本解析是否完整。",
             "- 文献接口可能超时、限流或离线；失败不等于论文有问题。",
             "",
@@ -147,14 +150,37 @@ def analyze_paper(
     render_pages: bool = False,
     csv_path: str | Path | None = None,
     json_path: str | Path | None = None,
+    source_data: list[str | Path] | None = None,
+    mineru_dir: str | Path | None = None,
+    mineru_url: str | None = None,
 ) -> dict[str, Any]:
     pdf_path = Path(pdf_path)
     out_dir = ensure_dir(out_dir)
     warnings: list[str] = []
 
-    text = extract_pdf_text(pdf_path)
-    image_result = analyze_images(pdf_path, out_dir / "images_module", render_pages=render_pages)
-    stats_result = analyze_stats(text=text, csv_path=csv_path, json_path=json_path, out_dir=out_dir / "stats_module")
+    mineru = resolve_mineru_inputs(
+        pdf_path=pdf_path,
+        mineru_dir=mineru_dir,
+        mineru_url=mineru_url,
+        work_dir=out_dir / "mineru_module",
+    )
+    if mineru.get("warning"):
+        warnings.append(str(mineru["warning"]))
+    text = mineru.get("text") or extract_pdf_text(pdf_path)
+    image_paths = mineru.get("images") if mineru.get("ok") else None
+    image_result = analyze_images(
+        pdf_path,
+        out_dir / "images_module",
+        render_pages=render_pages,
+        image_paths=image_paths,
+    )
+    stats_result = analyze_stats(
+        text=text,
+        csv_path=csv_path,
+        json_path=json_path,
+        source_data=source_data,
+        out_dir=out_dir / "stats_module",
+    )
     lit_result = analyze_literature(text=text, skip_network=skip_network, out_dir=out_dir / "lit_module")
 
     findings = []
@@ -174,6 +200,11 @@ def analyze_paper(
         "disclaimer": DISCLAIMER,
         "disclaimer_zh": DISCLAIMER_ZH,
         "skip_network": skip_network,
+        "mineru": {
+            "mode": mineru.get("mode"),
+            "ok": bool(mineru.get("ok")),
+            "warning": mineru.get("warning"),
+        },
         "paper": {
             "path": str(pdf_path),
             "dois": identifiers.get("dois") or [],
@@ -209,6 +240,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--render-pages", action="store_true", help="Also render PDF pages for image screening")
     parser.add_argument("--csv", help="Optional CSV table for statistical checks")
     parser.add_argument("--json", help="Optional JSON payload for statistical checks")
+    parser.add_argument("--source-data", nargs="+", help="Optional supplementary .xlsx/.csv source-data files")
+    parser.add_argument("--mineru-dir", help="Optional already-parsed MinerU output directory")
+    parser.add_argument("--mineru-url", help="Optional local MinerU HTTP API base URL; default off")
     return parser
 
 
@@ -221,6 +255,9 @@ def main(argv: list[str] | None = None) -> int:
         render_pages=args.render_pages,
         csv_path=args.csv,
         json_path=args.json,
+        source_data=args.source_data,
+        mineru_dir=args.mineru_dir,
+        mineru_url=args.mineru_url,
     )
     print(f"Wrote {Path(args.out_dir) / 'report.json'}")
     print(f"Wrote {Path(args.out_dir) / 'report.md'}")

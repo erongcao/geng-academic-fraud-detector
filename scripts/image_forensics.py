@@ -902,6 +902,159 @@ def save_comparison_sheet(
     return dest
 
 
+def _apply_named_transform(image: Image.Image, transform: str | None) -> Image.Image:
+    rgb = _to_rgb(image)
+    if not transform or transform in {"identity", "rot0"}:
+        return rgb
+    if transform in {"flipH", "rot0_flipH"}:
+        return ImageOps.mirror(rgb)
+    if transform in {"flipV", "rot0_flipV"}:
+        return ImageOps.flip(rgb)
+    for name, variant in dihedral_variants(rgb):
+        if name == transform:
+            return variant
+    return rgb
+
+
+def save_difference_overlay(
+    image_a: Image.Image,
+    image_b: Image.Image,
+    dest: Path,
+    *,
+    transform: str | None = None,
+    points_a: list[list[float]] | None = None,
+    points_b: list[list[float]] | None = None,
+) -> dict[str, Any]:
+    """Align B onto A and save a difference image. Identical pixels become black."""
+    a = np.asarray(_to_rgb(image_a).copy(), dtype=np.float32)
+    compare_b = _apply_named_transform(image_b, transform)
+    b_img = compare_b
+    warped = None
+    valid = None
+    if HAS_CV2 and points_a and points_b and len(points_a) >= 4 and len(points_b) >= 4:
+        src = np.float32(points_b).reshape(-1, 1, 2)
+        dst = np.float32(points_a).reshape(-1, 1, 2)
+        try:
+            homography, _mask = cv2.findHomography(src, dst, cv2.RANSAC, 4.0)
+        except cv2.error:
+            homography = None
+        if homography is not None:
+            array_b = np.asarray(_to_rgb(compare_b))
+            warped = cv2.warpPerspective(array_b, homography, (a.shape[1], a.shape[0]))
+            valid = cv2.warpPerspective(
+                np.full(array_b.shape[:2], 255, dtype=np.uint8),
+                homography,
+                (a.shape[1], a.shape[0]),
+            ) > 127
+    if warped is None:
+        b_resized = b_img.resize((image_a.size[0], image_a.size[1]), Image.Resampling.LANCZOS)
+        warped = np.asarray(b_resized, dtype=np.float32)
+        valid = np.ones(a.shape[:2], dtype=bool)
+    warped_f = warped.astype(np.float32)
+    diff = np.abs(a - warped_f).mean(axis=2)
+    # Identical overlap pixels become black; larger differences stay bright.
+    # Pixels outside the aligned overlap stay mid-gray so they are not mistaken for a match.
+    overlay = np.clip(diff * 3.0, 0, 255).astype(np.uint8)
+    overlay[~valid] = 128
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(overlay, mode="L").save(dest)
+    overlap = diff[valid] if valid.any() else diff.ravel()
+    identical_share = float((overlap <= 6.0).mean()) if overlap.size else 0.0
+    return {
+        "path": str(dest),
+        "mean_abs_diff": round(float(overlap.mean()) if overlap.size else 0.0, 4),
+        "identical_share": round(identical_share, 4),
+        "overlap_fraction": round(float(valid.mean()), 4),
+    }
+
+
+def maybe_downrank_zoomed_inset(
+    pair: dict[str, Any],
+    item_a: ExtractedImage,
+    item_b: ExtractedImage,
+    overlay: dict[str, Any],
+) -> dict[str, Any]:
+    """Down-rank a same-figure crop only when the aligned difference is nearly empty."""
+    same_parent = bool(item_a.parent_id) and item_a.parent_id == item_b.parent_id
+    area_a = max(1, item_a.width * item_a.height)
+    area_b = max(1, item_b.width * item_b.height)
+    size_ratio = min(area_a, area_b) / max(area_a, area_b)
+    reliable = (
+        same_parent
+        and size_ratio <= 0.55
+        and overlay.get("identical_share", 0) >= 0.92
+        and overlay.get("mean_abs_diff", 99) <= 6.0
+        and overlay.get("overlap_fraction", 0) >= 0.35
+    )
+    pair["difference_overlay"] = overlay
+    if reliable:
+        pair["possible_zoomed_inset"] = True
+        pair["severity"] = "low"
+        pair["note"] = (
+            "Aligned difference is nearly empty and one same-figure panel is much smaller; "
+            "this may be a zoomed inset rather than undisclosed reuse."
+        )
+    else:
+        pair["possible_zoomed_inset"] = False
+    return pair
+
+
+def extract_image_files(
+    paths: Iterable[str | Path],
+    out_dir: str | Path,
+    *,
+    min_side: int = MIN_IMAGE_SIDE,
+) -> tuple[list[ExtractedImage], list[str]]:
+    image_dir = ensure_dir(Path(out_dir) / "images")
+    extracted: list[ExtractedImage] = []
+    warnings: list[str] = []
+    for index, raw in enumerate(paths, start=1):
+        path = Path(raw)
+        try:
+            image = _downscale_for_screening(load_image(path), MAX_SCREEN_SIDE)
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"Failed to read MinerU image {path}: {exc}")
+            continue
+        if min(image.size) < min_side:
+            continue
+        image_id = f"mineru_{index}_{path.stem}"
+        dest = image_dir / f"{image_id}.png"
+        image.save(dest, compress_level=1)
+        extracted.append(
+            ExtractedImage(
+                image_id=image_id,
+                path=dest,
+                page=0,
+                source="embedded",
+                width=image.size[0],
+                height=image.size[1],
+                sha256=sha256_pixels(image),
+            )
+        )
+    panels: list[ExtractedImage] = []
+    for item in extracted:
+        image = load_image(item.path)
+        for idx, panel in enumerate(split_panels(image), start=1):
+            panel_id = f"{item.image_id}_panel{idx}"
+            dest = image_dir / f"{panel_id}.png"
+            panel.save(dest, compress_level=1)
+            panels.append(
+                ExtractedImage(
+                    image_id=panel_id,
+                    path=dest,
+                    page=item.page,
+                    source="panel",
+                    width=panel.size[0],
+                    height=panel.size[1],
+                    sha256=sha256_pixels(panel),
+                    parent_id=item.image_id,
+                    panel_index=idx,
+                )
+            )
+    extracted.extend(panels)
+    return extracted, warnings
+
+
 def save_ela_heatmap(image: Image.Image, ela: np.ndarray, dest: Path) -> Path:
     base = _to_rgb(image).resize((ela.shape[1], ela.shape[0]))
     heat = ela - ela.min()
@@ -1503,6 +1656,7 @@ def analyze_images(
 ) -> dict[str, Any]:
     out_dir = Path(out_dir)
     compare_dir = ensure_dir(out_dir / "comparisons")
+    overlay_dir = ensure_dir(out_dir / "overlays")
     ela_dir = ensure_dir(out_dir / "ela")
     items = list(images)
     findings: list[dict[str, Any]] = []
@@ -1546,8 +1700,18 @@ def analyze_images(
                 title=f"{item_a.image_id} vs {item_b.image_id} | {pair['kind']}",
             )
             pair["comparison_sheet"] = str(sheet)
+            overlay_path = overlay_dir / f"{item_a.image_id}__{item_b.image_id}_diff.png"
+            overlay = save_difference_overlay(
+                cache[item_a.image_id]["image"],
+                cache[item_b.image_id]["image"],
+                overlay_path,
+                transform=pair.get("best_transform"),
+            )
+            pair = maybe_downrank_zoomed_inset(pair, item_a, item_b, overlay)
+            pair["difference_overlay_path"] = str(overlay_path)
             reuse_pairs.append(pair)
             artifacts.append(str(sheet))
+            artifacts.append(str(overlay_path))
             findings.append(
                 finding(
                     finding_id=f"reuse-{len(reuse_pairs)}",
@@ -1560,7 +1724,7 @@ def analyze_images(
                     ),
                     location=f"page {item_a.page} / page {item_b.page}",
                     evidence=pair,
-                    artifacts=[str(sheet), str(item_a.path), str(item_b.path)],
+                    artifacts=[str(sheet), str(overlay_path), str(item_a.path), str(item_b.path)],
                 )
             )
 
@@ -1668,8 +1832,20 @@ def analyze_images(
             points_b=match.get("points_b"),
         )
         pair["comparison_sheet"] = str(sheet)
+        overlay_path = overlay_dir / f"{item_a.image_id}__{item_b.image_id}_diff.png"
+        overlay = save_difference_overlay(
+            cache[item_a.image_id]["image"],
+            cache[item_b.image_id]["image"],
+            overlay_path,
+            transform=match.get("transform"),
+            points_a=match.get("points_a"),
+            points_b=match.get("points_b"),
+        )
+        pair = maybe_downrank_zoomed_inset(pair, item_a, item_b, overlay)
+        pair["difference_overlay_path"] = str(overlay_path)
         reuse_pairs.append(pair)
         artifacts.append(str(sheet))
+        artifacts.append(str(overlay_path))
         findings.append(
             finding(
                 finding_id=f"reuse-{len(reuse_pairs)}",
@@ -1682,7 +1858,7 @@ def analyze_images(
                 ),
                 location=f"page {item_a.page} / page {item_b.page}",
                 evidence=pair,
-                artifacts=[str(sheet), str(item_a.path), str(item_b.path)],
+                artifacts=[str(sheet), str(overlay_path), str(item_a.path), str(item_b.path)],
             )
         )
 
@@ -1772,14 +1948,27 @@ def analyze_pdf(
     *,
     render_pages: bool = False,
     min_side: int = MIN_IMAGE_SIDE,
+    image_paths: Iterable[str | Path] | None = None,
 ) -> dict[str, Any]:
     out_dir = ensure_dir(out_dir)
-    images, warnings = extract_pdf_images(
-        pdf_path,
-        out_dir,
-        render_pages=render_pages,
-        min_side=min_side,
-    )
+    if image_paths:
+        images, warnings = extract_image_files(image_paths, out_dir, min_side=min_side)
+        if not images:
+            images, pdf_warnings = extract_pdf_images(
+                pdf_path,
+                out_dir,
+                render_pages=render_pages,
+                min_side=min_side,
+            )
+            warnings.extend(pdf_warnings)
+            warnings.append("MinerU images were unusable; fell back to PDF image extraction.")
+    else:
+        images, warnings = extract_pdf_images(
+            pdf_path,
+            out_dir,
+            render_pages=render_pages,
+            min_side=min_side,
+        )
     result = analyze_images(images, out_dir)
     result["warnings"] = warnings + result.get("warnings", [])
     result["input"] = str(pdf_path)

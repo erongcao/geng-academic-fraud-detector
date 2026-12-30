@@ -5,7 +5,7 @@
 ## 统一命令
 
 ```bash
-python3 scripts/analyze_paper.py PAPER.pdf --out-dir OUTDIR [--skip-network] [--render-pages] [--csv TABLE.csv] [--json DATA.json]
+python3 scripts/analyze_paper.py PAPER.pdf --out-dir OUTDIR [--skip-network] [--render-pages] [--csv TABLE.csv] [--json DATA.json] [--source-data FILE ...] [--mineru-dir DIR] [--mineru-url URL]
 ```
 
 | 参数 | 含义 |
@@ -15,12 +15,15 @@ python3 scripts/analyze_paper.py PAPER.pdf --out-dir OUTDIR [--skip-network] [--
 | `--skip-network` | 跳过 Crossref / PubMed / PubPeer 网络请求 |
 | `--render-pages` | 额外渲染整页，适合缺少内嵌图的扫描件 |
 | `--csv` / `--json` | 补充数值表或结构化统计输入 |
+| `--source-data` | 一个或多个补充 `.xlsx` / `.csv` 源数据文件 |
+| `--mineru-dir` | 已解析的 MinerU 输出目录，读取 Markdown/HTML 表格和提取图 |
+| `--mineru-url` | 可选的本地 MinerU HTTP API，例如 `http://127.0.0.1:8000`。默认关闭。需用户自行安装并启动 MinerU。未配置或不可达时回退到 PDF 解析。也可使用环境变量 `MINERU_API_URL`。 |
 
 ## 单模块命令
 
 ```bash
 python3 scripts/image_forensics.py PAPER.pdf --out-dir OUTDIR [--render-pages] [--min-side 48]
-python3 scripts/stats_checker.py --pdf PAPER.pdf [--text-file T.txt] [--csv T.csv] [--json T.json] --out-dir OUTDIR
+python3 scripts/stats_checker.py --pdf PAPER.pdf [--text-file T.txt] [--csv T.csv] [--json T.json] [--source-data FILE ...] --out-dir OUTDIR
 python3 scripts/lit_checker.py --pdf PAPER.pdf [--doi DOI] [--pmid PMID] [--authors "A, B"] [--skip-network] --out-dir OUTDIR
 ```
 
@@ -36,7 +39,8 @@ python3 scripts/lit_checker.py --pdf PAPER.pdf [--doi DOI] [--pmid PMID] [--auth
 - `local_feature_overlap`：局部关键点经 RANSAC 几何验证后，支持部分视野重叠。重叠视野会对齐后再比较相似度。对比图框出内点区域。
 - `flipped_partial_overlap`：同一局部特征检查在水平或垂直翻转后匹配。
 - 不同荧光通道下的同一结构不会记为复用。
-- 请打开 `comparisons/` 并排图，确认不是相似构图或合法共用对照。红框与蓝点标出匹配内点区域。
+- 请打开 `comparisons/` 并排图和 `overlays/` 对齐差分图。对齐重叠区内相同像素为黑色，重叠区外为灰色。红框与蓝点标出匹配内点区域。
+- 仅当同一图中一块面板明显更小、且对齐差分几乎全黑时，才下调为可能的合法放大插图。
 
 ### 图像拼接
 
@@ -49,11 +53,18 @@ python3 scripts/lit_checker.py --pdf PAPER.pdf [--doi DOI] [--pmid PMID] [--auth
 ### 统计与数据
 
 - `grim_inconsistency`：在整数尺度假设下，报告均值与 n 不相容。
+- `grimmer_inconsistency`：在整数尺度与样本 SD 假设下，报告均值和 SD 与 n 不相容。
 - `p_value_mismatch`：由报告的 t/F/χ²/r 重算的 p 值与原文不符，或显著性决策翻转。
-- `constant_difference`：两列差值几乎恒定。
+- `welch_marker_mismatch`：由均值±SD(n) 重算的 Welch p 值与附近显著性标记不符。
+- `identical_sequence` / `reordered_identical_sequence` / `near_identical_sequence`：源数据或表格序列重复，包括数值相同但顺序不同。
+- `constant_difference` / `constant_ratio` / `linear_relationship`：两列呈恒定差值、恒定比值或近似直线 `y ≈ a*x + b`。
+- `sd_fixed_percent_of_mean`：报告 SD 接近均值的固定百分比。
+- `percent_count_mismatch` / `subgroup_count_mismatch`：Table 1 风格的 `n (%)` 与人数不符，或亚组人数之和不等于报告总 n。
 - `trailing_digit_anomaly`：末位数字明显偏离均匀分布。
 - `identical_sds`：大量 SD 完全相同。
 - `p_value_clustering`：较多 p 值落在 0.04–0.05。
+- 如有 Markdown / HTML 表格，会一并解析。
+- Carlisle 基线均衡检验未实现。
 
 ### 文献
 

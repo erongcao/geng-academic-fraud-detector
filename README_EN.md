@@ -10,7 +10,8 @@ The work is inspired by 耿同学讲故事, who emphasized side-by-side figure c
 
 - Replaces text-only PDF prompting with runnable modules for image forensics, statistical checks, literature metadata, and a unified CLI.
 - Extracts embedded PDF images, splits light- and dark-background microscopy grids, screens for reuse after rotation, flip, crop, scale, or partial field-of-view overlap, and records ELA plus seam signals on continuous-tone regions.
-- Implements GRIM, statcheck-style p-value recomputation, trailing-digit tests, identical SDs, constant column relationships, and p-value clustering.
+- Implements GRIM, GRIMMER, statcheck-style p-value recomputation, trailing-digit tests, identical SDs, constant column relationships, source-data reuse scans, Table 1 count/percentage checks, and p-value clustering.
+- Flagged image-reuse pairs also get an aligned pixel-difference overlay. An optional MinerU directory or local MinerU API can be supplied; MinerU is off by default and the toolkit falls back to the PDF parser if it is unavailable.
 - Queries Crossref and PubMed, builds PubPeer lookup URLs, and degrades cleanly on timeout, offline use, or rate limits.
 - Adds bilingual documentation and a pytest suite.
 - Instructs agents to run the scripts, visually inspect flagged pairs, and follow “flag ≠ proof” guardrails.
@@ -19,8 +20,8 @@ The work is inspired by 耿同学讲故事, who emphasized side-by-side figure c
 
 | # | Dimension | What the toolkit does |
 |---|-----------|------------------------|
-| 1 | Image reuse | Perceptual hashes, SSIM, cross-correlation, optional local-feature matching including flips, side-by-side sheets |
-| 2 | Data anomalies | GRIM, trailing digits, identical SDs, constant column relationships |
+| 1 | Image reuse | Perceptual hashes, SSIM, cross-correlation, optional local-feature matching including flips, side-by-side sheets, aligned difference overlays |
+| 2 | Data anomalies | GRIM, GRIMMER, trailing digits, identical SDs, column relationships, source-data reuse, Table 1 count checks |
 | 3 | Image splicing | ELA anomaly scores on continuous-tone regions plus vertical/horizontal seam and background-noise checks |
 | 4 | Statistical anomalies | Recompute p-values from t / F / χ² / r; flag decision-changing gaps and p-value clustering |
 | 5 | Publication pattern / timeline | Coarse PubMed timeline and recent author-volume checks |
@@ -47,12 +48,13 @@ python3 -m pip install -r requirements-optional.txt
 python3 -m pip install -r requirements-dev.txt
 ```
 
-Core dependencies are `pymupdf`, `pypdf`, `Pillow`, `numpy`, `scipy`, and `requests`. `opencv-python-headless` is optional (`requirements-optional.txt` or the `cv` extra) and enables SIFT/AKAZE/ORB local-feature matching; the toolkit falls back to hashes and SSIM/NCC when it is absent.
+Core dependencies are `pymupdf`, `pypdf`, `Pillow`, `numpy`, `scipy`, `requests`, and `openpyxl`. `opencv-python-headless` is optional (`requirements-optional.txt` or the `cv` extra) and enables SIFT/AKAZE/ORB local-feature matching; the toolkit falls back to hashes and SSIM/NCC when it is absent. MinerU is not a dependency and must be installed by the user.
 
 ## Quickstart
 
 ```bash
 python3 scripts/analyze_paper.py paper.pdf --out-dir out/paper --skip-network
+python3 scripts/analyze_paper.py paper.pdf --out-dir out/paper --skip-network --source-data source.xlsx
 ```
 
 Omit `--skip-network` when you want Crossref, PubMed, and PubPeer reachability checks.
@@ -61,7 +63,7 @@ Typical outputs:
 
 - `out/paper/report.json`
 - `out/paper/report.md`
-- `out/paper/images_module/` extracted images, comparison sheets, ELA heatmaps
+- `out/paper/images_module/` extracted images, comparison sheets, aligned difference overlays, ELA heatmaps
 - `out/paper/stats_module/stats_checker.json`
 - `out/paper/lit_module/lit_checker.json`
 
@@ -91,14 +93,16 @@ python3 scripts/analyze_paper.py paper.pdf --out-dir out/full --render-pages
 python3 -m pytest
 ```
 
-Tests use synthetic images and a synthetic PDF. They cover exact, rotated, flipped, and cropped reuse; seam and ELA flags; GRIM; p-value recomputation; constant column differences; trailing digits; literature parsing with mocked APIs; and an end-to-end `--skip-network` smoke run.
+Tests use synthetic images and a synthetic PDF. They cover exact, rotated, flipped, and cropped reuse; difference overlays; seam and ELA flags; GRIM; GRIMMER; source-data reuse; count/percentage checks; MinerU directory ingestion and fallback; p-value recomputation; constant column differences; trailing digits; literature parsing with mocked APIs; and an end-to-end `--skip-network` smoke run.
 
 The upstream example report remains at [test/example-report.md](test/example-report.md) as a record of the earlier prompt-only skill. That example discusses a publicly retracted paper. Automated tests in this fork do not depend on real papers.
 
 ## Limitations
 
 - Automated matching can flag similar compositions, legitimate reused controls, or compression artifacts.
-- GRIM assumes integer-scale observations.
+- GRIM / GRIMMER assume integer-scale observations.
+- A Carlisle-style baseline balance test is not implemented.
+- MinerU must be installed and started by the user; it is off by default.
 - Statistical recomputation defaults to two-sided tests and depends on text parsing.
 - Scanned pages, low-resolution figures, and heavy cropping reduce recall.
 - Network failures are warnings, not paper-level findings.

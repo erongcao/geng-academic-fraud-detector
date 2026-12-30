@@ -42,11 +42,24 @@ python3 scripts/analyze_paper.py /path/to/paper.pdf --out-dir /path/to/out --ski
 
 有网络且需要核对 DOI、撤稿、PubMed 时间线或 PubPeer 链接时，去掉 `--skip-network`。
 
+若有补充原始数据或已解析的 MinerU 输出：
+
+```bash
+python3 scripts/analyze_paper.py /path/to/paper.pdf --out-dir /path/to/out --skip-network \
+  --source-data /path/to/source.xlsx /path/to/table.csv
+python3 scripts/analyze_paper.py /path/to/paper.pdf --out-dir /path/to/out --skip-network \
+  --mineru-dir /path/to/mineru_output
+# 仅当用户已自行安装并启动本地 MinerU 时：
+# python3 scripts/analyze_paper.py /path/to/paper.pdf --out-dir /path/to/out --mineru-url http://127.0.0.1:8000
+```
+
+MinerU 默认关闭。请用户自行安装并启动 MinerU；本仓库不捆绑 MinerU，也不假设任何个人机器路径。若目录或本地 API 不可用，脚本回退到现有 PDF 解析，并在报告中写明。
+
 也可单独运行：
 
 ```bash
 python3 scripts/image_forensics.py /path/to/paper.pdf --out-dir /path/to/out/images
-python3 scripts/stats_checker.py --pdf /path/to/paper.pdf --out-dir /path/to/out/stats
+python3 scripts/stats_checker.py --pdf /path/to/paper.pdf --source-data /path/to/source.xlsx --out-dir /path/to/out/stats
 python3 scripts/lit_checker.py --pdf /path/to/paper.pdf --out-dir /path/to/out/lit --skip-network
 ```
 
@@ -57,14 +70,15 @@ python3 scripts/lit_checker.py --pdf /path/to/paper.pdf --out-dir /path/to/out/l
 - `report.md`：按「耿同学六式」组织的筛查报告
 - `report.json`：完整机器可读结果
 - `images_module/comparisons/`：被标记图像对的并排对比图
+- `images_module/overlays/`：按匹配变换对齐后的像素差分图；相同像素为黑色
 - `images_module/ela/`：ELA / 接缝相关热图（如有）
 
 ### 4. 目视复核被标记图像
 
 对脚本标出的每一对候选复用图：
 
-1. 打开并排对比图和原始提取图
-2. 判断是否为同一图像，或旋转 / 翻转 / 裁剪 / 缩放后的重叠
+1. 打开并排对比图、对齐差分图和原始提取图
+2. 判断是否为同一图像，或旋转 / 翻转 / 裁剪 / 缩放后的重叠；差分图重叠区内大片黑色表示对齐后像素接近，灰色表示未落入对齐重叠区
 3. 对照 figure caption 声称的实验条件
 4. 若只是相似构图、重复对照或压缩伪影，降级或排除该信号
 
@@ -88,13 +102,14 @@ python3 scripts/lit_checker.py --pdf /path/to/paper.pdf --out-dir /path/to/out/l
 
 ### 第二式：数据异常
 
-脚本：`stats_checker.py` 解析均值±SD、n 与数值表，执行 GRIM 检验、末位数字均匀性、相同 SD、列间恒定差值等检查。
+脚本：`stats_checker.py` 解析均值±SD、n 与数值表，执行 GRIM / GRIMMER、末位数字均匀性、相同 SD、列间恒定差值等检查。提供 `--source-data` 时，会扫描 `.xlsx` / `.csv` 各表各列，查找完全相同、顺序不同但数值相同、近似相同、恒定差值、恒定比值和近似线性关系。还可核对 `n (%)` 与人数是否一致，以及在能解析显著性标记时用均值±SD(n) 重算 Welch t 检验。Carlisle 基线均衡检验未实现。
 
 人工复核要点：
 
-- GRIM 仅适用于整数尺度观测（计数、量表条目等）
+- GRIM / GRIMMER 仅适用于整数尺度观测（计数、量表条目等）；GRIMMER 默认按样本 SD（除以 n-1）
 - 列间恒定差值需要排除单位换算或表格排版
 - 单一末位数字偏离不足以支持系统性结论
+- 源数据列重复需要对照图注与补充材料标签，补充材料本身可能标错图号
 
 ### 第三式：图片拼接
 
@@ -187,7 +202,9 @@ python3 scripts/lit_checker.py --pdf /path/to/paper.pdf --out-dir /path/to/out/l
 
 - 扫描版 PDF 若无内嵌图，需加 `--render-pages`，误报可能上升。
 - OpenCV 未安装时，局部特征匹配（含翻转核对）会跳过，哈希与 SSIM/NCC 仍可用。安装 `opencv-python-headless` 可启用 SIFT/AKAZE/ORB 部分重叠检测。
-- GRIM 不适用于连续测量均值。
+- GRIM / GRIMMER 不适用于连续测量均值。
+- Carlisle 基线均衡检验未实现。
+- MinerU 为可选输入，需用户自行安装并启动；默认关闭。
 - 文献 API 可能超时、限流或离线。
 - 本工具不能替代原始数据审查。
 

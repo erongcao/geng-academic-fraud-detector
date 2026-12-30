@@ -24,6 +24,20 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from common import DISCLAIMER, ensure_dir, finding, module_result, write_json
+from numeric_checks import (
+    CARLISLE_STATUS,
+    compare_numeric_series,
+    decimal_places as numeric_decimal_places,
+    fixed_sd_percent_of_mean,
+    grimmer_consistent,
+    load_source_data,
+    numeric_columns_from_table,
+    parse_html_tables,
+    parse_markdown_tables,
+    table1_checks,
+    tables_to_text,
+    welch_marker_checks,
+)
 
 try:
     import pymupdf
@@ -471,6 +485,7 @@ def analyze_text(
     digit_tokens = extra_tokens[:] if extra_tokens else decimal_tokens(tokens)
 
     grim_results = []
+    grimmer_results: list[dict[str, Any]] = []
     for idx, row in enumerate(means, start=1):
         if row.get("n") is None:
             continue
@@ -496,6 +511,38 @@ def analyze_text(
                     location=row["span"],
                 )
             )
+        if row.get("sd") is not None:
+            sd_token = None
+            sd_match = re.search(rf"(?:±|\+/-|\+\/-)\s*({NUM})", row["span"])
+            if sd_match:
+                sd_token = sd_match.group(1)
+            grimmer = grimmer_consistent(
+                row["mean"],
+                float(row["sd"]),
+                int(row["n"]),
+                decimals,
+                numeric_decimal_places(sd_token) if sd_token else 2,
+                mean_token=row["mean_token"],
+                sd_token=sd_token,
+            )
+            grimmer["span"] = row["span"]
+            grimmer_results.append(grimmer)
+            if grimmer.get("applicable") and not grimmer["consistent"]:
+                findings.append(
+                    finding(
+                        finding_id=f"grimmer-{idx}",
+                        dimension=2,
+                        finding_type="grimmer_inconsistency",
+                        severity="high",
+                        summary=(
+                            f"GRIMMER inconsistency: mean {row['mean_token']} ± {row['sd']} "
+                            f"with n={row['n']} is not possible for integer-scale observations "
+                            f"under a sample-SD assumption."
+                        ),
+                        evidence=grimmer,
+                        location=row["span"],
+                    )
+                )
 
     statcheck_results = []
     for idx, test in enumerate(tests, start=1):
@@ -591,6 +638,77 @@ def analyze_text(
             )
         )
 
+    sd_percent = fixed_sd_percent_of_mean(
+        [(row["mean"], row["sd"]) for row in means if row.get("sd") is not None]
+    )
+    if sd_percent.get("flagged"):
+        findings.append(
+            finding(
+                finding_id="sd-percent-1",
+                dimension=2,
+                finding_type="sd_fixed_percent_of_mean",
+                severity="medium",
+                summary=(
+                    f"Reported SDs stay near {sd_percent['mean_ratio']:.3f} of the corresponding means "
+                    f"across {sd_percent['n']} values."
+                ),
+                evidence=sd_percent,
+            )
+        )
+
+    welch_flags = welch_marker_checks(text)
+    for idx, flag in enumerate(welch_flags, start=1):
+        findings.append(
+            finding(
+                finding_id=f"welch-{idx}",
+                dimension=4,
+                finding_type="welch_marker_mismatch",
+                severity="medium",
+                summary=(
+                    f"Welch recomputation from mean ± SD (n) gives p={flag['welch']['p']:.4g}, "
+                    f"which disagrees with the nearby marker '{flag['marker']}'."
+                ),
+                evidence=flag,
+                location=flag.get("window"),
+            )
+        )
+
+    table_flags = table1_checks(text)
+    for idx, flag in enumerate(table_flags, start=1):
+        findings.append(
+            finding(
+                finding_id=f"table1-{idx}",
+                dimension=2,
+                finding_type=flag["kind"],
+                severity="medium",
+                summary=(
+                    f"Table count/percentage check failed ({flag['kind'].replace('_', ' ')})."
+                ),
+                evidence=flag,
+                location=flag.get("line"),
+            )
+        )
+
+    structured_tables = parse_markdown_tables(text) + parse_html_tables(text)
+    structured_columns = []
+    for idx, table_rows in enumerate(structured_tables, start=1):
+        structured_columns.extend(numeric_columns_from_table(table_rows, source=f"table{idx}"))
+    structured_flags = compare_numeric_series(structured_columns) if structured_columns else []
+    for idx, flag in enumerate(structured_flags, start=1):
+        findings.append(
+            finding(
+                finding_id=f"table-series-{idx}",
+                dimension=2,
+                finding_type=flag["kind"],
+                severity="high" if "identical" in flag["kind"] else "medium",
+                summary=(
+                    f"Structured table series {flag['series_a']} and {flag['series_b']} "
+                    f"show a {flag['kind'].replace('_', ' ')}."
+                ),
+                evidence=flag,
+            )
+        )
+
     return module_result(
         "stats_checker",
         findings=findings,
@@ -599,16 +717,26 @@ def analyze_text(
             "means_parsed": len(means),
             "p_values_parsed": len(p_values),
             "grim_checks": len(grim_results),
+            "grimmer_checks": len(grimmer_results),
             "table_rows": len(parsed_table or []),
+            "structured_tables": len(structured_tables),
+            "welch_checks": len(welch_flags),
+            "table1_checks": len(table_flags),
         },
         extra={
             "grim": grim_results,
+            "grimmer": grimmer_results,
             "statcheck": statcheck_results,
             "trailing_digits": digit_result,
             "identical_sds": sd_result,
             "column_relationships": col_flags,
             "p_clustering": cluster,
             "parsed_means": means,
+            "sd_percent_of_mean": sd_percent,
+            "welch_marker_checks": welch_flags,
+            "table1": table_flags,
+            "structured_series": structured_flags,
+            "carlisle": CARLISLE_STATUS,
         },
     )
 
@@ -620,6 +748,7 @@ def analyze_inputs(
     text_file: str | Path | None = None,
     csv_path: str | Path | None = None,
     json_path: str | Path | None = None,
+    source_data: list[str | Path] | None = None,
     out_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     chunks: list[str] = []
@@ -630,7 +759,11 @@ def analyze_inputs(
     if text:
         chunks.append(text)
     if text_file:
-        chunks.append(Path(text_file).read_text(encoding="utf-8"))
+        file_text = Path(text_file).read_text(encoding="utf-8")
+        chunks.append(file_text)
+        structured = parse_markdown_tables(file_text) + parse_html_tables(file_text)
+        if structured:
+            chunks.append(tables_to_text(structured))
     if csv_path:
         table, extra_tokens = load_csv_table(csv_path)
         chunks.append(Path(csv_path).read_text(encoding="utf-8"))
@@ -649,11 +782,46 @@ def analyze_inputs(
         chunks.append(json.dumps(payload, ensure_ascii=False))
     combined = "\n".join(chunks)
     result = analyze_text(combined, table=table, extra_tokens=extra_tokens or None)
+    source_columns = load_source_data(source_data) if source_data else []
+    source_flags = compare_numeric_series(source_columns) if source_columns else []
+    unique_flags = []
+    seen_pairs: set[tuple[str, str, str]] = set()
+    value_lookup = {
+        f"{column['source']}:{column['label']}": tuple(round(v, 6) for v in column["values"])
+        for column in source_columns
+    }
+    for flag in source_flags:
+        key_a = value_lookup.get(flag["series_a"], ())
+        key_b = value_lookup.get(flag["series_b"], ())
+        pair_key = (flag["kind"], str(sorted([key_a, key_b])))
+        if pair_key in seen_pairs:
+            continue
+        seen_pairs.add(pair_key)
+        unique_flags.append(flag)
+    source_flags = unique_flags
+    for idx, flag in enumerate(source_flags, start=1):
+        result["findings"].append(
+            finding(
+                finding_id=f"source-{idx}",
+                dimension=2,
+                finding_type=flag["kind"],
+                severity="high" if "identical" in flag["kind"] else "medium",
+                summary=(
+                    f"Source-data series {flag['series_a']} and {flag['series_b']} "
+                    f"show a {flag['kind'].replace('_', ' ')}."
+                ),
+                evidence=flag,
+            )
+        )
+    result["metrics"]["source_series"] = len(source_columns)
+    result["metrics"]["source_flags"] = len(source_flags)
+    result["source_data_flags"] = source_flags
     result["input"] = {
         "pdf": str(pdf) if pdf else None,
         "text_file": str(text_file) if text_file else None,
         "csv": str(csv_path) if csv_path else None,
         "json": str(json_path) if json_path else None,
+        "source_data": [str(path) for path in source_data] if source_data else [],
     }
     if out_dir:
         out = ensure_dir(out_dir)
@@ -668,20 +836,26 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--text-file", help="Path to a text file")
     parser.add_argument("--csv", help="CSV table of numeric values")
     parser.add_argument("--json", help="JSON payload with text/table/tests")
+    parser.add_argument(
+        "--source-data",
+        nargs="+",
+        help="One or more supplementary .xlsx or .csv source-data files",
+    )
     parser.add_argument("--out-dir", help="Directory for stats_checker.json")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if not any([args.pdf, args.text, args.text_file, args.csv, args.json]):
-        raise SystemExit("Provide --pdf, --text, --text-file, --csv, and/or --json")
+    if not any([args.pdf, args.text, args.text_file, args.csv, args.json, args.source_data]):
+        raise SystemExit("Provide --pdf, --text, --text-file, --csv, --json, and/or --source-data")
     result = analyze_inputs(
         pdf=args.pdf,
         text=args.text,
         text_file=args.text_file,
         csv_path=args.csv,
         json_path=args.json,
+        source_data=args.source_data,
         out_dir=args.out_dir,
     )
     print(json.dumps({"findings": len(result["findings"]), "metrics": result["metrics"]}, ensure_ascii=False, indent=2))

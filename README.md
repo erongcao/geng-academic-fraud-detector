@@ -10,7 +10,8 @@
 
 - 从“只靠提示词阅读 PDF”升级为可运行脚本：图像取证、统计核对、文献元数据检查、统一 CLI。
 - 图像模块可提取 PDF 内嵌图，拆分浅色/深色显微网格，检测旋转/翻转/裁剪及局部视野重叠，并给出面向连续色调图像的 ELA 与接缝信号。
-- 统计模块实现 GRIM、statcheck 风格 p 值重算、末位数字、相同 SD、列间恒定差值和 p 值聚集检查。
+- 统计模块实现 GRIM、GRIMMER、statcheck 风格 p 值重算、末位数字、相同 SD、列间恒定差值、源数据重复扫描、Table 1 人数/百分比核对和 p 值聚集检查。
+- 图像复用对会额外输出对齐后的像素差分图。可选读取已解析的 MinerU 目录或本地 MinerU API；默认关闭，失败时回退到 PDF 解析。
 - 文献模块查询 Crossref 与 PubMed，生成 PubPeer 检索链接，并在超时、离线、限流时优雅降级。
 - 提供中英双语 README 与使用说明，以及 pytest 自动化测试。
 - Skill 要求智能体运行脚本、目视复核对比图，并遵守“信号 ≠ 证明”的护栏。
@@ -19,8 +20,8 @@
 
 | 式 | 名称 | 本工具做什么 |
 |----|------|----------------|
-| 一 | 图片复用 | 感知哈希、SSIM、互相关、可选局部特征匹配（含翻转），输出并排对比图 |
-| 二 | 数据异常 | GRIM、末位数字、相同 SD、列间恒定关系 |
+| 一 | 图片复用 | 感知哈希、SSIM、互相关、可选局部特征匹配（含翻转），输出并排对比图与对齐差分图 |
+| 二 | 数据异常 | GRIM、GRIMMER、末位数字、相同 SD、列间关系、源数据重复与 Table 1 计数核对 |
 | 三 | 图片拼接 | 连续色调图像的 ELA 异常评分、垂直/水平接缝与背景噪声不连续 |
 | 四 | 统计异常 | 由 t / F / χ² / r 重算 p 值，检查决策性差异与 p 值聚集 |
 | 五 | 产出与时间线 | PubMed 发表时间与作者近年文献量的粗粒度检查 |
@@ -47,12 +48,13 @@ python3 -m pip install -r requirements-optional.txt
 python3 -m pip install -r requirements-dev.txt
 ```
 
-核心依赖：`pymupdf`、`pypdf`、`Pillow`、`numpy`、`scipy`、`requests`。`opencv-python-headless` 为可选增强（见 `requirements-optional.txt` 或 `cv` extra），用于 SIFT/AKAZE/ORB 局部特征匹配；未安装时自动回退到哈希与 SSIM/NCC。
+核心依赖：`pymupdf`、`pypdf`、`Pillow`、`numpy`、`scipy`、`requests`、`openpyxl`。`opencv-python-headless` 为可选增强（见 `requirements-optional.txt` 或 `cv` extra），用于 SIFT/AKAZE/ORB 局部特征匹配；未安装时自动回退到哈希与 SSIM/NCC。MinerU 不是依赖，需用户自行安装。
 
 ## 快速开始
 
 ```bash
 python3 scripts/analyze_paper.py paper.pdf --out-dir out/paper --skip-network
+python3 scripts/analyze_paper.py paper.pdf --out-dir out/paper --skip-network --source-data source.xlsx
 ```
 
 有网络时可去掉 `--skip-network`，以查询 Crossref、PubMed 和 PubPeer 页面可达性。
@@ -61,7 +63,7 @@ python3 scripts/analyze_paper.py paper.pdf --out-dir out/paper --skip-network
 
 - `out/paper/report.json`
 - `out/paper/report.md`
-- `out/paper/images_module/` 提取图、对比图、ELA 热图
+- `out/paper/images_module/` 提取图、对比图、对齐差分图、ELA 热图
 - `out/paper/stats_module/stats_checker.json`
 - `out/paper/lit_module/lit_checker.json`
 
@@ -91,14 +93,16 @@ python3 scripts/analyze_paper.py paper.pdf --out-dir out/full --render-pages
 python3 -m pytest
 ```
 
-测试使用合成图像和合成 PDF，覆盖精确/旋转/翻转/裁剪复用、接缝与 ELA 信号、GRIM、p 值重算、列差、末位数字、文献解析与 mock API，以及 `--skip-network` 端到端冒烟。
+测试使用合成图像和合成 PDF，覆盖精确/旋转/翻转/裁剪复用、差分图、接缝与 ELA 信号、GRIM、GRIMMER、源数据重复、人数/百分比核对、MinerU 目录读取与回退、p 值重算、列差、末位数字、文献解析与 mock API，以及 `--skip-network` 端到端冒烟。
 
 上游示例报告仍保留在 [test/example-report.md](test/example-report.md)，用于说明早期纯提示词 skill 的输出形态。该示例讨论的是一篇已公开撤稿论文；本 fork 的自动测试不依赖真实论文。
 
 ## 局限
 
 - 自动比对可能把相似构图、合法重复对照或压缩伪影标为候选。
-- GRIM 假定整数尺度数据。
+- GRIM / GRIMMER 假定整数尺度数据。
+- Carlisle 基线均衡检验未实现。
+- MinerU 需用户自行安装并启动，默认关闭。
 - 统计重算默认双侧检验，并依赖文本解析质量。
 - 扫描件、低分辨率图和严重裁切会降低召回。
 - 网络接口失败只记录警告，不构成论文问题。
