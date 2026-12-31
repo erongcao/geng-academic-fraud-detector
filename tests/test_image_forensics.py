@@ -14,6 +14,8 @@ from image_forensics import (
     ela_score,
     edge_overlap_match,
     feature_overlap_match,
+    is_blank_or_low_information,
+    is_informative,
     save_comparison_sheet,
     save_difference_overlay,
     ncc_overlap,
@@ -218,6 +220,20 @@ def test_fluorescence_panels_are_not_ela_flagged(tmp_path: Path) -> None:
     path = save_png(panel, tmp_path / "fluor.png")
     result = analyze_images([_item(path, "fluor")], tmp_path / "fluor_out")
     assert result["metrics"]["splice_candidates"] == 0
+
+
+def test_blank_blot_strips_are_not_reuse_flagged(tmp_path: Path) -> None:
+    blank_a = Image.new("RGB", (180, 90), (248, 248, 248))
+    blank_b = Image.new("RGB", (180, 90), (246, 246, 246))
+    assert is_blank_or_low_information(blank_a) is True
+    assert is_informative(blank_a) is False
+    path_a = save_png(blank_a, tmp_path / "blank_a.png")
+    path_b = save_png(blank_b, tmp_path / "blank_b.png")
+    result = analyze_images([_item(path_a, "blank_a"), _item(path_b, "blank_b")], tmp_path / "blank_out")
+    assert result["metrics"]["reuse_candidates"] == 0
+    textured = textured_image(seed=8, size=(160, 160))
+    assert is_blank_or_low_information(textured) is False
+    assert is_informative(textured) is True
 
 
 def test_seam_and_ela_flags(tmp_path: Path) -> None:
