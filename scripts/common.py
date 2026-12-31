@@ -19,7 +19,7 @@ DISCLAIMER_ZH = (
 )
 
 TOOL_NAME = "geng-academic-fraud-detector"
-TOOL_VERSION = "2.0.0"
+TOOL_VERSION = "1.0.1"
 
 
 def utc_now_iso() -> str:

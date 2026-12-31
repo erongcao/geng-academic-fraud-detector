@@ -15,7 +15,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from common import DISCLAIMER, DISCLAIMER_ZH, TOOL_NAME, TOOL_VERSION, ensure_dir, utc_now_iso, write_json
 from image_forensics import analyze_pdf as analyze_images
-from lit_checker import analyze_literature, extract_pdf_text
+from lit_checker import analyze_literature, extract_pdf_text, parse_identifiers
 from mineru_ingest import resolve_mineru_inputs
 from stats_checker import analyze_inputs as analyze_stats
 
@@ -192,6 +192,13 @@ def analyze_paper(
     warnings.extend(lit_result.get("warnings") or [])
 
     identifiers = (lit_result.get("identifiers") or {})
+    parsed_ids = parse_identifiers(text)
+    dois = list(identifiers.get("dois") or parsed_ids.get("dois") or [])
+    # Prefer a DOI that matches the PDF filename stem when the article DOI is present.
+    stem = pdf_path.stem.lower().replace("_", "-")
+    filename_hits = [doi for doi in dois if doi.lower().replace("/", "-") in stem or stem in doi.lower().replace("/", "-")]
+    if filename_hits:
+        dois = filename_hits + [doi for doi in dois if doi not in filename_hits]
     report = {
         "tool": TOOL_NAME,
         "version": TOOL_VERSION,
@@ -207,9 +214,9 @@ def analyze_paper(
         },
         "paper": {
             "path": str(pdf_path),
-            "dois": identifiers.get("dois") or [],
-            "pmids": identifiers.get("pmids") or [],
-            "title_guess": identifiers.get("title"),
+            "dois": dois,
+            "pmids": identifiers.get("pmids") or parsed_ids.get("pmids") or [],
+            "title_guess": identifiers.get("title") or parsed_ids.get("title_guess"),
         },
         "screening_level": screening_level(findings),
         "findings": findings,

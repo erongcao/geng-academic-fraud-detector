@@ -93,7 +93,7 @@ python3 scripts/analyze_paper.py paper.pdf --out-dir out/full --render-pages
 python3 -m pytest
 ```
 
-测试使用合成图像和合成 PDF，覆盖精确/旋转/翻转/裁剪复用、差分图、接缝与 ELA 信号、空白条带过滤、GRIM、GRIMMER、源数据重复、不等长恒定差值、模板化小数、源数据末位数字、大表分层筛查与索引比较、整数步长噪声过滤、人数/百分比核对、MinerU 目录读取与回退、p 值重算、列差、末位数字、文献解析与 mock API，以及 `--skip-network` 端到端冒烟。
+测试使用合成图像和合成 PDF，覆盖精确/旋转/翻转/裁剪复用、差分图、接缝与 ELA 信号、空白条带过滤、GRIM、GRIMMER、源数据重复、不等长恒定差值、模板化小数、源数据末位数字、大表分层筛查与索引比较、整数步长噪声过滤、人数/百分比核对、MinerU 目录读取与回退、p 值重算、列差、末位数字、文献解析与 mock API，以及 `--skip-network` 端到端冒烟。v1.0.1 还覆盖 DOI 粘连清理、参考文献页码误报过滤、连续临床指标的 GRIM 跳过、末位数字效应量阈值、统计列/自分割噪声过滤，以及 UMAP 图和多通道免疫荧光拆分过滤。
 
 上游示例报告仍保留在 [test/example-report.md](test/example-report.md)，用于说明早期纯提示词 skill 的输出形态。该示例讨论的是一篇已公开撤稿论文；本 fork 的自动测试不依赖真实论文。
 

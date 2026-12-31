@@ -20,12 +20,69 @@ from scipy import stats
 NUM = r"[-+]?(?:\d+\.\d+|\.\d+|\d+)"
 NUM_TOKEN = r"[-+]?(?:\d+\.\d+|\.\d+|\d+)(?:[eE][-+]?\d+)?"
 N_PERCENT_RE = re.compile(
-    rf"(?P<count>\d+)\s*[\(（]\s*(?P<pct>{NUM})\s*%?\s*[\)）]"
+    rf"(?P<count>\d+)\s*[\(（]\s*(?P<pct>{NUM})\s*(?P<pct_sign>%?)\s*[\)）]"
 )
-TOTAL_N_RE = re.compile(r"\b(?:n|N)\s*=\s*(\d+)")
+N_VALUE = r"\d{1,3}(?:,\d{3})+|\d+"
+TOTAL_N_RE = re.compile(rf"\b(?:n|N)\s*=\s*({N_VALUE})\b")
+BACK_MATTER_RE = re.compile(
+    r"(?im)^[ \t]*(references|bibliography|acknowledgements|acknowledgments|reference list)[ \t]*$"
+)
+YEAR_PAREN_RE = re.compile(r"[\(（]\s*(?:19|20)\d{2}\s*[\)）]")
+PAGE_RANGE_YEAR_RE = re.compile(
+    r"\d+\s*[–\-−]\s*\d+\s*[\(（]\s*(?:19|20)\d{2}\s*[\)）]"
+)
+TABLE1_CONTEXT_RE = re.compile(
+    r"(table\s*1|baseline|characteristic|male|female|n\s*\(%\)|no\.\s*\(%\))",
+    re.IGNORECASE,
+)
+STAT_COLUMN_TOKENS = (
+    "p_val",
+    "pval",
+    "p_val_adj",
+    "padj",
+    "p.adj",
+    "p.adjust",
+    "p_adjust",
+    "fdr",
+    "q_val",
+    "qvalue",
+    "q_value",
+    "avg_log2fc",
+    "avg_logfc",
+    "log2fc",
+    "logfc",
+    "pct.1",
+    "pct.2",
+    "pct_1",
+    "pct_2",
+)
+MARKER_SUMMARY_TOKENS = (
+    "avg.exp",
+    "pct.exp",
+    "avg.exp.scaled",
+    "avg_exp",
+    "pct_exp",
+)
+CELLTYPE_TOKENS = (
+    "cell type",
+    "cell subset",
+    "naive cd4",
+    "th1-like",
+    "treg",
+    "cd8+",
+    "mait",
+    "kupffer",
+    "hepatocyte",
+    "monocyte",
+    "nk",
+    "b cell",
+    "plasma",
+    "cholangiocyte",
+    "stellate",
+)
 MEAN_SD_N_RE = re.compile(
     rf"(?P<mean>{NUM})\s*(?:±|\+/-|\+\/-)\s*(?P<sd>{NUM})"
-    rf"(?:[^\n]{{0,48}}?\bn\s*=\s*(?P<n>\d+))?",
+    rf"(?:[^\n]{{0,48}}?\bn\s*=\s*(?P<n>{N_VALUE})\b)?",
     re.IGNORECASE,
 )
 SIG_MARKER_RE = re.compile(
@@ -36,7 +93,16 @@ SIG_MARKER_RE = re.compile(
 
 
 def parse_number(token: str) -> float:
-    return float(token.strip())
+    return float(token.strip().replace(",", ""))
+
+
+def parse_sample_size(token: str | int | None) -> int | None:
+    if token is None:
+        return None
+    text = str(token).strip().replace(",", "")
+    if not text.isdigit():
+        return None
+    return int(text)
 
 
 def decimal_places(token: str) -> int:
@@ -373,6 +439,49 @@ def _is_index_or_time_series(values: np.ndarray, label: str = "") -> bool:
     return False
 
 
+def _column_blob(column: dict[str, Any]) -> str:
+    return f"{column.get('source', '')} {column.get('label', '')}".lower()
+
+
+def _looks_like_stat_output_column(column: dict[str, Any]) -> bool:
+    blob = _column_blob(column)
+    return any(tok in blob for tok in STAT_COLUMN_TOKENS)
+
+
+def _looks_like_marker_summary_column(column: dict[str, Any]) -> bool:
+    blob = _column_blob(column)
+    if any(tok in blob for tok in MARKER_SUMMARY_TOKENS):
+        return True
+    # Marker-gene tables often carry avg.exp / pct.exp next to gene symbols.
+    return "marker gene" in blob and any(tok in blob for tok in ("avg", "pct", "p_val", "padj"))
+
+
+def _looks_like_celltype_composition_column(column: dict[str, Any]) -> bool:
+    blob = _column_blob(column)
+    return any(tok in blob for tok in CELLTYPE_TOKENS)
+
+
+def _sheet_key(column: dict[str, Any]) -> str:
+    source = str(column.get("source") or "")
+    parts = source.split(":")
+    if len(parts) >= 2:
+        return ":".join(parts[:2])
+    return source
+
+
+def noise_near_identical_pair(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """Drop benign near-matches among stats outputs, marker summaries, and same-sheet composition columns."""
+    if _looks_like_stat_output_column(a) or _looks_like_stat_output_column(b):
+        return True
+    if _looks_like_marker_summary_column(a) and _looks_like_marker_summary_column(b):
+        return True
+    if _sheet_key(a) == _sheet_key(b) and (
+        _looks_like_celltype_composition_column(a) or _looks_like_celltype_composition_column(b)
+    ):
+        return True
+    return False
+
+
 def _looks_like_gene_or_go_series(column: dict[str, Any]) -> bool:
     blob = f"{column.get('source', '')} {column.get('label', '')}".lower()
     markers = (
@@ -473,6 +582,21 @@ def _fractional_match_ratio(a: list[str], b: list[str]) -> float:
         return 0.0
     hits = sum(1 for i in range(n) if a[i] == b[i])
     return hits / n
+
+
+def _skip_self_split_template(column: dict[str, Any]) -> bool:
+    """A single p-value / score column split into sub-blocks is not cross-group templating."""
+    if _looks_like_stat_output_column(column) or _looks_like_marker_summary_column(column):
+        return True
+    values = np.asarray(column.get("values") or [], dtype=np.float64)
+    if values.size and _is_probability_series(values):
+        return True
+    tokens = [str(t) for t in (column.get("tokens") or [])]
+    # Excel float tails on one exported column often share long fractional endings after a blank split.
+    long_tails = [t for t in tokens if "." in t and len(t.split(".", 1)[1]) >= 8]
+    if tokens and len(long_tails) >= max(4, int(0.6 * len(tokens))):
+        return True
+    return False
 
 
 def _split_group_fractional_match(column: dict[str, Any]) -> dict[str, Any] | None:
@@ -709,7 +833,7 @@ def compare_numeric_series(columns: list[dict[str, Any]]) -> list[dict[str, Any]
         length_buckets.setdefault(int(values.size), []).append(idx)
 
         split = _split_group_fractional_match(column)
-        if split:
+        if split and not _skip_self_split_template(column):
             _append_flag(
                 flags,
                 seen,
@@ -754,7 +878,8 @@ def compare_numeric_series(columns: list[dict[str, Any]]) -> list[dict[str, Any]
 
         near = _best_alignment(va, vb, _near)
         if near is not None:
-            _append_flag(flags, seen, {**record, "kind": "near_identical_sequence", **near[2]})
+            if not noise_near_identical_pair(a, b):
+                _append_flag(flags, seen, {**record, "kind": "near_identical_sequence", **near[2]})
             return
 
         def _const_diff(x: np.ndarray, y: np.ndarray) -> float | None:
@@ -792,6 +917,9 @@ def compare_numeric_series(columns: list[dict[str, Any]]) -> list[dict[str, Any]
                 len(set(parts_a)) >= TEMPLATED_MULTISET_MIN_DISTINCT
                 and tuple(sorted(parts_a)) == tuple(sorted(parts_b))
             )
+            if _looks_like_stat_output_column(a) and _looks_like_stat_output_column(b):
+                sequential = False
+                multiset = False
             values_differ = not (
                 va.size == vb.size and np.allclose(va, vb, atol=1e-9, rtol=0)
             )
@@ -1255,7 +1383,12 @@ def trailing_digit_distribution(digits: list[int], *, min_n: int = TRAILING_DIGI
     top_share = float(proportions[top_digit])
     digit5_count = int(counts[5])
     digit5_share = float(proportions[5])
-    flagged = bool(p < 0.01 or top_share >= 0.22 or digit5_share >= 0.20)
+    # Large scRNA-seq sheets make tiny 11–13% skews statistically significant.
+    # Require both significance and a practical concentration / effect-size threshold.
+    cramers_v = float(math.sqrt(max(chi2, 0.0) / (len(digits) * 9.0)))
+    significant = bool(p < 0.01)
+    effect = bool(top_share >= 0.18 or cramers_v >= 0.12 or digit5_share >= 0.20)
+    flagged = bool(significant and effect)
     return {
         "applicable": True,
         "n": len(digits),
@@ -1263,6 +1396,7 @@ def trailing_digit_distribution(digits: list[int], *, min_n: int = TRAILING_DIGI
         "proportions": [round(x, 4) for x in proportions],
         "chi2": float(chi2),
         "p": float(p),
+        "cramers_v": round(cramers_v, 4),
         "top_digit": top_digit,
         "top_count": top_count,
         "top_share": round(top_share, 4),
@@ -1415,13 +1549,50 @@ def welch_marker_checks(text: str) -> list[dict[str, Any]]:
     return flags
 
 
+def strip_back_matter(text: str) -> str:
+    """Drop References / Bibliography / Acknowledgements so page ranges are not parsed as n (%)."""
+    match = BACK_MATTER_RE.search(text or "")
+    if match:
+        return text[: match.start()]
+    # Some PDFs emit the heading without a clean line break.
+    loose = re.search(
+        r"(?i)(?:\n|\A)\s*(references|bibliography|acknowledgements|acknowledgments)\s*(?:\n|$)",
+        text or "",
+    )
+    if loose:
+        return text[: loose.start()]
+    return text or ""
+
+
+def _table1_percent_match_ok(line: str, match: re.Match[str], text_window: str) -> bool:
+    raw = match.group(0)
+    pct_token = match.group("pct")
+    has_percent = bool(match.group("pct_sign"))
+    if PAGE_RANGE_YEAR_RE.search(line) or YEAR_PAREN_RE.search(raw):
+        return False
+    if re.fullmatch(r"(?:19|20)\d{2}", pct_token or ""):
+        return False
+    if has_percent:
+        return True
+    # Without %, require Table-1 context and a plausible percentage, never a year.
+    if not TABLE1_CONTEXT_RE.search(text_window) and not TABLE1_CONTEXT_RE.search(line):
+        return False
+    try:
+        pct = parse_number(pct_token)
+    except ValueError:
+        return False
+    return 0.0 <= pct <= 100.0
+
+
 def table1_checks(text: str) -> list[dict[str, Any]]:
     flags: list[dict[str, Any]] = []
+    text = strip_back_matter(text)
     lines = text.splitlines()
     current_n = None
     subgroup_counts: list[int] = []
     subgroup_line = None
-    for line in lines:
+    for idx, line in enumerate(lines):
+        window = "\n".join(lines[max(0, idx - 3) : idx + 1])
         total = TOTAL_N_RE.search(line)
         if total:
             if current_n is not None and subgroup_counts:
@@ -1435,10 +1606,12 @@ def table1_checks(text: str) -> list[dict[str, Any]]:
                             "line": subgroup_line,
                         }
                     )
-            current_n = int(total.group(1))
+            current_n = parse_sample_size(total.group(1))
             subgroup_counts = []
             subgroup_line = line
         for match in N_PERCENT_RE.finditer(line):
+            if not _table1_percent_match_ok(line, match, window):
+                continue
             count = int(match.group("count"))
             pct = parse_number(match.group("pct"))
             if current_n:
