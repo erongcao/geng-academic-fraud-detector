@@ -359,6 +359,7 @@ def trailing_digit_test(digits: list[int]) -> dict[str, Any]:
     expected = np.full(10, len(digits) / 10.0)
     chi2, p = stats.chisquare(counts, expected)
     zero_five_share = float((counts[0] + counts[5]) / len(digits))
+    top_share = float(counts.max() / len(digits))
     flagged = bool(p < 0.01 or zero_five_share >= 0.45)
     return {
         "applicable": True,
@@ -367,6 +368,7 @@ def trailing_digit_test(digits: list[int]) -> dict[str, Any]:
         "chi2": float(chi2),
         "p": float(p),
         "zero_five_share": round(zero_five_share, 4),
+        "top_share": round(top_share, 4),
         "flagged": flagged,
     }
 
@@ -608,12 +610,15 @@ def analyze_text(
 
     digit_result = trailing_digit_test(last_digits(values, digit_tokens))
     if digit_result.get("flagged"):
+        strong_digits = float(digit_result.get("zero_five_share") or 0) >= 0.45 or float(
+            digit_result.get("top_share") or 0
+        ) >= 0.22
         findings.append(
             finding(
                 finding_id="digits-1",
                 dimension=2,
                 finding_type="trailing_digit_anomaly",
-                severity="medium",
+                severity="high" if strong_digits else "low",
                 summary=(
                     f"Trailing digits deviate from uniformity "
                     f"(chi-square p={digit_result['p']:.4g}, n={digit_result['n']})."
@@ -843,6 +848,8 @@ def analyze_inputs(
             "templated_decimal_sequence",
             "constant_difference",
         } or "identical" in kind
+        if flag.get("series_a") == flag.get("series_b"):
+            continue
         extra = ""
         if kind == "constant_difference" and flag.get("difference") is not None:
             extra = f" (difference {flag['difference']})"
@@ -865,12 +872,13 @@ def analyze_inputs(
     for idx, check in enumerate(digit_checks, start=1):
         if not check.get("flagged"):
             continue
+        strong_digits = float(check.get("digit5_share") or 0) >= 0.22 or float(check.get("top_share") or 0) >= 0.22
         result["findings"].append(
             finding(
                 finding_id=f"source-digits-{idx}",
                 dimension=2,
                 finding_type="trailing_digit_anomaly",
-                severity="medium",
+                severity="high" if strong_digits else "low",
                 summary=(
                     f"Source-data trailing digits in {check['scope']} deviate from uniformity "
                     f"(n={check['n']}, digit {check['top_digit']} count {check['top_count']} "

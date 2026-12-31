@@ -36,8 +36,10 @@ Every finding carries `screening_flag: true`. A flag means “worth a human look
 - `exact_or_near_duplicate`: pixels or hashes nearly match.
 - `transformed_reuse`: still highly similar after rotation or flip.
 - `cropped_or_scaled_overlap`: cross-correlation suggests a cropped or scaled overlap.
-- `local_feature_overlap`: local keypoints plus RANSAC geometry support a partial field-of-view overlap. The overlapping field is warped into alignment and must still look similar. Comparison sheets box the inlier region.
+- `local_feature_overlap`: local keypoints plus RANSAC geometry support a partial field-of-view overlap. The overlapping field is warped into alignment and must still look similar. Comparison sheets box the inlier region. v1.1.0 retrieves these pairs from a paper-wide RootSIFT index, including cross-figure 20–50% crops that whole-panel pHash would miss.
 - `flipped_partial_overlap`: the same local-feature check matches after a horizontal or vertical flip.
+- Same-page duplicate PDF extractions of one image are collapsed before pairwise comparison, and a composite figure is never compared with its own extracted subpanel.
+- Kaplan–Meier curves and other statistical plots are excluded from microscopy reuse and ELA alerts.
 - Same-structure panels from different fluorescence channels are not treated as reuse.
 - Multi-channel immunofluorescence splits of one field, such as DAPI-only versus Merge or Red-only versus Green-only, are treated as expected channel views rather than undisclosed reuse.
 - Vector/synthetic plots (UMAP, t-SNE, scatter, bar, violin) with a light canvas are excluded from microscopy reuse and ELA splice alerts.
@@ -63,7 +65,8 @@ Every finding carries `screening_flag: true`. A flag means “worth a human look
 - `constant_difference` / `constant_ratio` / `linear_relationship`: two numeric series differ by a constant, a constant ratio, or an approximate line `y ≈ a*x + b`. Fractional measurement offsets such as `+0.3` or `-0.15` rank first; time/day, monotonic index, and integer-step columns are filtered.
 - `templated_decimal_sequence`: groups differ in their integer parts but reuse the same fractional/decimal endings. Rounded `.00` / `.50` data do not trigger this check.
 - `sd_fixed_percent_of_mean`: reported SDs stay near a fixed percentage of the corresponding means.
-- `percent_count_mismatch` / `subgroup_count_mismatch`: Table 1 style `n (%)` values disagree with counts, or subgroup counts do not add up to the reported total n. References, bibliography, and acknowledgements are stripped first; page ranges and years such as `93–110 (2020)` are not treated as `n (%)`.
+- `percent_count_mismatch` / `subgroup_count_mismatch`: Table 1 style `n (%)` values disagree with counts, or subgroup counts do not add up to the reported total n. References, bibliography, and acknowledgements are stripped first; page ranges and years such as `93–110 (2020)` are not treated as `n (%)`. Bare Table 1 totals such as `86`, `Total 86`, or `Cases (86)` are accepted as denominators. Clinical staging prose such as `T3 (42.55%)` or `Stage II (30.1%)` is not treated as `n (%)`.
+- Screening levels are `clean`, `low`, `review`, and `review_strongly`. Informational notices such as mild trailing-digit skew do not by themselves raise a paper to `review_strongly`.
 - `trailing_digit_anomaly`: trailing digits depart from a uniform distribution. `--source-data` feeds decimal measurements from `.xlsx` / `.csv` into this check and reports exact digit counts and proportions. A flag requires both statistical significance and a practical concentration threshold, so large near-uniform scRNA-seq sheets are not flagged for 11–13% top-digit shares.
 - `near_identical_sequence` ignores benign matches among statistical output columns (`p_val`, `padj`, `pct.1`, `pct.2`, `logfc`, and similar) and marker-gene summary columns.
 - Numeric columns longer than 2,000 rows are not skipped. They go through an O(N) whole-column screen for exact copies, constant differences, constant ratios, templated decimals, and trailing digits. Those sheets are listed in `large_sheets_tiered_screened`. Only extreme sheets above about 500,000 rows or 500 numeric columns are skipped and recorded in `skipped_large_sheets`.
@@ -79,6 +82,7 @@ Every finding carries `screening_flag: true`. A flag means “worth a human look
 - `publication_timeline` / `author_publication_volume`: coarse timeline or volume signals.
 - Timeouts, offline use, and HTTP 429 appear only as `warnings`.
 - Glued PDF tokens such as `10.1038/s41467-024-53104-9.Correspondence` are cleaned back to the article DOI before Crossref / PubMed lookup.
+- Unbalanced trailing `)`, `]`, `.`, or `,` are stripped, while balanced Elsevier parentheses such as `10.1016/S0140-6736(20)30183-5` are preserved.
 
 ## Suggested review order
 

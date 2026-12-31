@@ -19,7 +19,7 @@ from typing import Any, Iterable
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 from scipy.fft import dct
-from scipy.ndimage import gaussian_filter, sobel
+from scipy.ndimage import gaussian_filter, sobel, uniform_filter
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -53,6 +53,9 @@ MAX_SCREEN_SIDE = 1800
 FEATURE_MIN_INLIERS = 14
 FEATURE_MAX_SIDE = 640
 FEATURE_NFEATURES = 800
+FEATURE_KEYPOINT_CAP = 800
+DESCRIPTOR_VOTE_MIN = 8
+DESCRIPTOR_VOTE_RATIO = 0.80
 HASH_SIZE = 8
 PHASH_MATCH = 10
 DHASH_MATCH = 12
@@ -61,6 +64,7 @@ DHASH_PREFILTER = 14
 SSIM_MATCH = 0.82
 NCC_CROP_MATCH = 0.88
 ORB_MATCH_MIN = 18
+NEAR_EXACT_PHASH = 4
 
 
 @dataclass
@@ -699,14 +703,101 @@ def split_panels(image: Image.Image, min_side: int = MIN_PANEL_SIDE) -> list[Ima
     ]
     # A single unsplit figure is not a panel list.
     if len(panels) < 2:
-        return []
+        thin = split_thin_fluorescence_grid(_to_rgb(image), min_side=min_side)
+        thin = [panel for panel in thin if min(panel.size) >= min_side and is_informative(panel, min_side=min_side)]
+        return thin if len(thin) >= 2 else []
     if len(panels) > MAX_PANELS_PER_FIGURE:
         panels = sorted(
             panels,
             key=lambda im: (region_kind(im) != "chart_or_label", im.size[0] * im.size[1]),
             reverse=True,
         )[:MAX_PANELS_PER_FIGURE]
+    refined: list[Image.Image] = []
+    changed = False
+    for panel in panels:
+        pieces = split_thin_fluorescence_grid(panel)
+        if len(pieces) > 1:
+            changed = True
+        refined.extend(pieces)
+    refined = [
+        panel
+        for panel in refined
+        if min(panel.size) >= min_side and is_informative(panel, min_side=min_side)
+    ]
+    if changed and 2 <= len(refined) <= MAX_PANELS_PER_FIGURE:
+        return refined
     return panels
+
+
+def _thin_separator_cuts(gray: np.ndarray, axis: int) -> list[int]:
+    """Find thin light or dark separator lines inside a fluorescence grid."""
+    if axis == 0:
+        mean = gray.mean(axis=0)
+        std = gray.std(axis=0)
+        dark = (gray < 35).mean(axis=0)
+        light = (gray > 235).mean(axis=0)
+        length = gray.shape[1]
+    else:
+        mean = gray.mean(axis=1)
+        std = gray.std(axis=1)
+        dark = (gray < 35).mean(axis=1)
+        light = (gray > 235).mean(axis=1)
+        length = gray.shape[0]
+    cuts = []
+    for i in range(2, length - 2):
+        # Separators are uniform rules; tissue rows can be dark without being a gutter.
+        is_light = light[i] >= 0.78 and std[i] <= 18 and mean[i] >= 220
+        is_dark = dark[i] >= 0.78 and std[i] <= 16 and mean[i] <= 38
+        if is_light or is_dark:
+            cuts.append(i)
+    # Keep one index per contiguous separator band.
+    bands = []
+    start = None
+    prev = None
+    for idx in cuts:
+        if start is None:
+            start = prev = idx
+            continue
+        if idx <= prev + 1:
+            prev = idx
+            continue
+        bands.append((start + prev) // 2)
+        start = prev = idx
+    if start is not None:
+        bands.append((start + prev) // 2)
+    return [c for c in bands if 8 < c < length - 8]
+
+
+def split_thin_fluorescence_grid(image: Image.Image, min_side: int = MIN_PANEL_SIDE) -> list[Image.Image]:
+    """Split leftover 2x2 / stacked fluorescence fields that use thin separators."""
+    rgb = _to_rgb(image)
+    if region_kind(rgb) not in {"fluorescence", "continuous"}:
+        return [rgb]
+    gray = gray_array(rgb)
+    if float((gray < 30).mean()) < 0.22:
+        return [rgb]
+    row_cuts = _thin_separator_cuts(gray, axis=1)
+    col_cuts = _thin_separator_cuts(gray, axis=0)
+    if not row_cuts and not col_cuts:
+        return [rgb]
+    # Only split near-regular grids or stacked pairs, not already isolated fields.
+    if len(row_cuts) > 3 or len(col_cuts) > 3:
+        return [rgb]
+    ys = [0] + row_cuts + [gray.shape[0]]
+    xs = [0] + col_cuts + [gray.shape[1]]
+    panels = []
+    parent_kind = region_kind(rgb)
+    for y0, y1 in zip(ys, ys[1:]):
+        for x0, x1 in zip(xs, xs[1:]):
+            if y1 - y0 < min_side or x1 - x0 < min_side:
+                continue
+            crop = rgb.crop((x0, y0, x1, y1))
+            if not is_informative(crop, min_side=min_side):
+                continue
+            if parent_kind == "fluorescence" and region_kind(crop) != "fluorescence":
+                continue
+            panels.append(crop)
+    return panels if len(panels) >= 2 else [rgb]
 
 
 def is_statistical_plot(image: Image.Image) -> bool:
@@ -728,6 +819,61 @@ def is_statistical_plot(image: Image.Image) -> bool:
     return False
 
 
+def is_smooth_canvas_plot(image: Image.Image) -> bool:
+    """Line, bar, and Kaplan–Meier plots keep large low-texture canvas regions."""
+    gray = gray_array(image)
+    if min(gray.shape) < 80:
+        return False
+    if float(np.median(gray)) < 70 or float((gray < 30).mean()) >= 0.25:
+        return False
+    mean = uniform_filter(gray, 7)
+    sq = uniform_filter(gray * gray, 7)
+    local_std = np.sqrt(np.maximum(sq - mean * mean, 0.0))
+    smooth = float((local_std < 6.0).mean())
+    edge = float((local_std >= 12.0).mean())
+    # Sparse plotted marks on a quiet canvas; microscopy fields stay textured.
+    return smooth >= 0.70 and edge <= 0.18
+
+
+def is_kaplan_meier_plot(image: Image.Image) -> bool:
+    """Kaplan–Meier step curves sit on a smooth canvas with sparse axis ink."""
+    if is_smooth_canvas_plot(image):
+        gray = gray_array(image)
+        # Survival curves are sparse ink on a quiet canvas, unlike tissue fields.
+        ink = float((gray < 210).mean())
+        if 0.01 <= ink <= 0.35:
+            return True
+    gray = gray_array(image)
+    white = float((gray > 235).mean())
+    black = float((gray < 40).mean())
+    if white < 0.48 or black >= 0.22:
+        return False
+    rgb = np.asarray(_to_rgb(image), dtype=np.float32)
+    sat_share = float(((rgb.max(axis=2) - rgb.min(axis=2)) > 28).mean())
+    if sat_share > 0.16:
+        return False
+    # Step curves produce long horizontal/vertical runs rather than tissue texture.
+    ink = gray < 210
+    if float(ink.mean()) < 0.01 or float(ink.mean()) > 0.28:
+        return False
+    row_ink = ink.mean(axis=1)
+    col_ink = ink.mean(axis=0)
+    axis_like = float((row_ink > 0.35).mean() + (col_ink > 0.35).mean())
+    return white >= 0.52 and axis_like >= 0.01
+
+
+def modality_kind(image: Image.Image) -> str:
+    """Route panels into microscopy/photo/blot versus statistical plots."""
+    if (
+        is_statistical_plot(image)
+        or is_kaplan_meier_plot(image)
+        or is_smooth_canvas_plot(image)
+        or region_kind(image) == "chart_or_label"
+    ):
+        return "statistical_plot"
+    return "microscopy_photo_blot"
+
+
 def region_kind(image: Image.Image) -> str:
     """Classify chart/label regions versus continuous-tone microscopy/blot/photo."""
     gray = gray_array(image)
@@ -739,7 +885,7 @@ def region_kind(image: Image.Image) -> str:
     # Charts and text labels are mostly blank canvas with sparse ink.
     if white >= 0.58 and black < 0.25:
         return "chart_or_label"
-    if is_statistical_plot(image):
+    if is_statistical_plot(image) or is_kaplan_meier_plot(image) or is_smooth_canvas_plot(image):
         return "chart_or_label"
     if black >= 0.30:
         return "fluorescence"
@@ -883,7 +1029,7 @@ def extract_pdf_images(
                 )
             )
     extracted.extend(panels)
-    return extracted, warnings
+    return deduplicate_extracted_images(extracted), warnings
 
 
 def save_comparison_sheet(
@@ -1093,7 +1239,7 @@ def extract_image_files(
                 )
             )
     extracted.extend(panels)
-    return extracted, warnings
+    return deduplicate_extracted_images(extracted), warnings
 
 
 def save_ela_heatmap(image: Image.Image, ela: np.ndarray, dest: Path) -> Path:
@@ -1151,6 +1297,12 @@ def extract_local_features(image: Image.Image) -> dict[str, Any] | None:
     keypoints, descriptors = detector.detectAndCompute(gray, None)
     if descriptors is None or keypoints is None or len(keypoints) < 8:
         return {"keypoints": [], "descriptors": None, "shape": gray.shape, "norm": norm, "scale": scale}
+    if len(keypoints) > FEATURE_KEYPOINT_CAP:
+        order = np.argsort([-float(kp.response) for kp in keypoints])[:FEATURE_KEYPOINT_CAP]
+        keypoints = [keypoints[int(i)] for i in order]
+        descriptors = descriptors[order]
+    if norm == cv2.NORM_L2:
+        descriptors = rootsift_descriptors(descriptors)
     return {
         "keypoints": keypoints,
         "descriptors": descriptors,
@@ -1158,6 +1310,32 @@ def extract_local_features(image: Image.Image) -> dict[str, Any] | None:
         "norm": norm,
         "scale": scale,
     }
+
+
+def rootsift_descriptors(descriptors: np.ndarray) -> np.ndarray:
+    """RootSIFT: L1-normalize, square-root, then L2-normalize."""
+    desc = np.asarray(descriptors, dtype=np.float32)
+    if desc.ndim != 2 or desc.size == 0:
+        return desc
+    desc = desc / (np.sum(np.abs(desc), axis=1, keepdims=True) + 1e-7)
+    desc = np.sqrt(np.maximum(desc, 0.0))
+    desc = desc / (np.linalg.norm(desc, axis=1, keepdims=True) + 1e-7)
+    return desc.astype(np.float32)
+
+
+def _inliers_are_collinear(points: np.ndarray) -> bool:
+    """Scale bars, rulers, and text baselines collapse onto a line."""
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    if pts.shape[0] < 8:
+        return True
+    centered = pts - pts.mean(axis=0)
+    try:
+        singular = np.linalg.svd(centered, compute_uv=False)
+    except np.linalg.LinAlgError:
+        return True
+    if singular.size < 2 or float(singular[0]) < 1e-6:
+        return True
+    return float(singular[1] / singular[0]) < 0.08
 
 
 def _ransac_inlier_mask(src: np.ndarray, dst: np.ndarray) -> np.ndarray | None:
@@ -1224,6 +1402,8 @@ def _match_feature_sets(feat_a: dict[str, Any], feat_b: dict[str, Any]) -> dict[
     span_y = float(np.ptp(pts_a[:, 1]))
     # Reject matches collapsed onto a line of repeated labels, axes, or tick marks.
     if span_x < 12 or span_y < 12:
+        return {**empty, "good": len(good), "inliers": len(inlier_idx)}
+    if _inliers_are_collinear(pts_a) or _inliers_are_collinear(pts_b):
         return {**empty, "good": len(good), "inliers": len(inlier_idx)}
     spread = span_x * span_y
     # Map boxes and points back toward the screening-image scale.
@@ -1305,6 +1485,26 @@ def active_fluorescence_channels(image: Image.Image) -> set[str]:
     return set()
 
 
+def composite_channel_strip(image: Image.Image) -> bool:
+    """True when a wide panel is a DAPI/Red/Green/Merge strip of one field."""
+    rgb = _to_rgb(image)
+    width, height = rgb.size
+    if width < height * 1.8 or width < 180:
+        return False
+    strips = 4 if width >= height * 3.2 else 3
+    tile_w = width // strips
+    if tile_w < 40:
+        return False
+    occupied = []
+    for idx in range(strips):
+        tile = rgb.crop((idx * tile_w, 0, width if idx == strips - 1 else (idx + 1) * tile_w, height))
+        occupied.append(frozenset(occupied_fluorescence_channels(tile) or active_fluorescence_channels(tile)))
+    nonempty = [item for item in occupied if item]
+    if len(nonempty) < 2:
+        return False
+    return len(set(nonempty)) >= 2
+
+
 def immunofluorescence_channel_split(image_a: Image.Image, image_b: Image.Image) -> bool:
     """True when two panels look like expected single-channel vs merge splits of one field."""
     gray_a = gray_array(image_a)
@@ -1347,6 +1547,10 @@ def appearance_compatible(
     kind_a = kind_a or region_kind(image_a)
     kind_b = kind_b or region_kind(image_b)
     if kind_a == "chart_or_label" or kind_b == "chart_or_label":
+        return False
+    if modality_kind(image_a) == "statistical_plot" or modality_kind(image_b) == "statistical_plot":
+        return False
+    if composite_channel_strip(image_a) or composite_channel_strip(image_b):
         return False
     if immunofluorescence_channel_split(image_a, image_b):
         return False
@@ -1610,6 +1814,8 @@ def feature_overlap_match(image_a: Image.Image, image_b: Image.Image, cache_a: d
     kind_b = (cache_b or {}).get("kind") or region_kind(image_b)
     if kind_a == "chart_or_label" or kind_b == "chart_or_label":
         return None
+    if modality_kind(image_a) == "statistical_plot" or modality_kind(image_b) == "statistical_plot":
+        return None
     if min(image_a.size) < 80 or min(image_b.size) < 80:
         return None
     # Same tissue photographed in different fluorescence channels is not reuse.
@@ -1693,7 +1899,7 @@ def compare_image_pair(
     if item_a.image_id == item_b.image_id:
         return None
     # Skip comparing a composite figure with its own cropped panels.
-    if item_a.parent_id == item_b.image_id or item_b.parent_id == item_a.image_id:
+    if pair_is_parent_child(item_a, item_b):
         return None
     if item_a.parent_id and item_a.parent_id == item_b.parent_id:
         # Sibling panels from the same composite can still be reused; keep them.
@@ -1707,6 +1913,8 @@ def compare_image_pair(
     kind_a = cache.get(item_a.image_id, {}).get("kind") or region_kind(image_a)
     kind_b = cache.get(item_b.image_id, {}).get("kind") or region_kind(image_b)
     if kind_a == "chart_or_label" or kind_b == "chart_or_label":
+        return None
+    if modality_kind(image_a) == "statistical_plot" or modality_kind(image_b) == "statistical_plot":
         return None
     if min(image_a.size) < 80 or min(image_b.size) < 80:
         return None
@@ -1772,6 +1980,176 @@ def compare_image_pair(
     }
 
 
+def pair_is_parent_child(item_a: ExtractedImage, item_b: ExtractedImage) -> bool:
+    return item_a.parent_id == item_b.image_id or item_b.parent_id == item_a.image_id
+
+
+def deduplicate_extracted_images(items: list[ExtractedImage]) -> list[ExtractedImage]:
+    """Drop same-page extraction duplicates while keeping genuine reused panels."""
+    kept: list[ExtractedImage] = []
+    seen_embedded: dict[tuple[int, str], ExtractedImage] = {}
+    parent_sha: dict[str, str] = {}
+    for item in items:
+        if item.source == "embedded":
+            key = (item.page, item.sha256)
+            previous = seen_embedded.get(key)
+            if previous is not None:
+                # Keep the larger extraction of the same pixels on one page.
+                if item.width * item.height > previous.width * previous.height:
+                    kept = [previous if other.image_id != previous.image_id else item for other in kept]
+                    seen_embedded[key] = item
+                continue
+            seen_embedded[key] = item
+        parent_sha[item.image_id] = item.sha256
+        kept.append(item)
+    # A split panel that is pixel-identical to its parent is not a distinct subpanel.
+    filtered = []
+    for item in kept:
+        if item.parent_id and parent_sha.get(item.parent_id) == item.sha256:
+            continue
+        filtered.append(item)
+    # Near-exact same-page embedded duplicates (identical crop vs whole object).
+    # Compare unrotated hashes only: a 90-degree reuse on the same page is real evidence.
+    drop: set[str] = set()
+    embedded = [item for item in filtered if item.source == "embedded"]
+    images: dict[str, Image.Image] = {}
+    hashes: dict[str, np.ndarray] = {}
+    for item in embedded:
+        try:
+            image = load_image(item.path)
+            images[item.image_id] = image
+            hashes[item.image_id] = phash_bits(_downscale_for_screening(image))
+        except Exception:
+            continue
+    for i, item_a in enumerate(embedded):
+        if item_a.image_id in drop or item_a.image_id not in hashes:
+            continue
+        for item_b in embedded[i + 1 :]:
+            if item_b.image_id in drop or item_b.page != item_a.page or item_b.image_id not in hashes:
+                continue
+            size_ratio = min(item_a.width * item_a.height, item_b.width * item_b.height) / max(
+                1, max(item_a.width * item_a.height, item_b.width * item_b.height)
+            )
+            if size_ratio < 0.92:
+                continue
+            if item_a.sha256 == item_b.sha256 or (
+                hamming(hashes[item_a.image_id], hashes[item_b.image_id]) <= NEAR_EXACT_PHASH
+                and ssim_score(gray_array(images[item_a.image_id]), gray_array(images[item_b.image_id])) >= 0.95
+            ):
+                smaller = item_a if item_a.width * item_a.height < item_b.width * item_b.height else item_b
+                drop.add(smaller.image_id)
+    if not drop:
+        return filtered
+    drop_parents = set(drop)
+    return [item for item in filtered if item.image_id not in drop and item.parent_id not in drop_parents]
+
+
+def _feature_descriptors(feat: dict[str, Any] | None) -> np.ndarray | None:
+    if not feat or feat.get("descriptors") is None:
+        return None
+    desc = np.asarray(feat["descriptors"])
+    if desc.ndim != 2 or desc.shape[0] < 8:
+        return None
+    return desc
+
+
+def descriptor_vote_pairs(
+    feature_items: list[ExtractedImage],
+    cache: dict[str, Any],
+    *,
+    key: str = "feat",
+    query_key: str | None = None,
+) -> dict[tuple[str, str], int]:
+    """Retrieve candidate pairs from a global descriptor index, bypassing pHash."""
+    votes: dict[tuple[str, str], int] = {}
+    packed: list[np.ndarray] = []
+    owners: list[int] = []
+    usable: list[int] = []
+    query_key = query_key or key
+    for idx, item in enumerate(feature_items):
+        desc = _feature_descriptors(cache.get(item.image_id, {}).get(key))
+        query = _feature_descriptors(cache.get(item.image_id, {}).get(query_key))
+        if desc is None or query is None:
+            continue
+        packed.append(desc)
+        owners.extend([idx] * int(desc.shape[0]))
+        usable.append(idx)
+    if len(usable) < 2 or not packed:
+        return votes
+    stacked = np.vstack(packed)
+    owner_arr = np.asarray(owners, dtype=np.int32)
+    float_desc = stacked.dtype != np.uint8
+    matcher = None
+    if HAS_CV2 and float_desc and stacked.shape[0] >= 16:
+        try:
+            matcher = cv2.FlannBasedMatcher({"algorithm": 1, "trees": 4}, {"checks": 48})
+            matcher.add([stacked.astype(np.float32)])
+            matcher.train()
+        except cv2.error:
+            matcher = None
+    for idx in usable:
+        item = feature_items[idx]
+        desc = _feature_descriptors(cache[item.image_id].get(query_key))
+        if desc is None:
+            continue
+        local: dict[int, int] = {}
+        if matcher is not None:
+            try:
+                neigh = matcher.knnMatch(desc.astype(np.float32), k=min(5, stacked.shape[0]))
+            except cv2.error:
+                neigh = []
+            for group in neigh:
+                chosen = None
+                second = None
+                for match in group:
+                    owner = int(owner_arr[int(match.trainIdx)])
+                    if owner == idx:
+                        continue
+                    if chosen is None:
+                        chosen = match
+                    elif int(owner_arr[int(match.trainIdx)]) != int(owner_arr[int(chosen.trainIdx)]):
+                        second = match
+                        break
+                    elif second is None:
+                        second = match
+                if chosen is None:
+                    continue
+                if second is not None and chosen.distance >= DESCRIPTOR_VOTE_RATIO * max(second.distance, 1e-6):
+                    continue
+                owner = int(owner_arr[int(chosen.trainIdx)])
+                local[owner] = local.get(owner, 0) + 1
+        else:
+            # Small papers or binary descriptors: vote with batched L2 / Hamming against other panels.
+            for other_idx in usable:
+                if other_idx == idx:
+                    continue
+                other = _feature_descriptors(cache[feature_items[other_idx].image_id].get(key))
+                if other is None:
+                    continue
+                if float_desc:
+                    # RootSIFT vectors are L2-normalized; cosine distance is 1 - dot.
+                    sim = desc.astype(np.float32) @ other.astype(np.float32).T
+                    best = sim.max(axis=1)
+                    local[other_idx] = int((best >= 0.72).sum())
+                elif HAS_CV2:
+                    bf = cv2.BFMatcher(cv2.NORM_HAMMING)
+                    pairs = bf.knnMatch(desc, other, k=2)
+                    good = 0
+                    for pair in pairs:
+                        if len(pair) < 2:
+                            continue
+                        if pair[0].distance < 0.80 * pair[1].distance:
+                            good += 1
+                    local[other_idx] = good
+        for other_idx, count in local.items():
+            if count < DESCRIPTOR_VOTE_MIN:
+                continue
+            a_id = feature_items[min(idx, other_idx)].image_id
+            b_id = feature_items[max(idx, other_idx)].image_id
+            votes[(a_id, b_id)] = max(votes.get((a_id, b_id), 0), count)
+    return votes
+
+
 def analyze_images(
     images: Iterable[ExtractedImage],
     out_dir: str | Path,
@@ -1780,7 +2158,7 @@ def analyze_images(
     compare_dir = ensure_dir(out_dir / "comparisons")
     overlay_dir = ensure_dir(out_dir / "overlays")
     ela_dir = ensure_dir(out_dir / "ela")
-    items = list(images)
+    items = deduplicate_extracted_images(list(images))
     findings: list[dict[str, Any]] = []
     artifacts: list[str] = []
     reuse_pairs: list[dict[str, Any]] = []
@@ -1792,16 +2170,24 @@ def analyze_images(
         image = load_image(item.path)
         if not is_informative(image):
             continue
-        cache[item.image_id] = {"image": image, "hashes": hash_bundle(image), "kind": region_kind(image)}
+        kind = region_kind(image)
+        cache[item.image_id] = {
+            "image": image,
+            "hashes": hash_bundle(image),
+            "kind": kind,
+            "modality": modality_kind(image),
+        }
         informative.append(item)
     promising_pairs = 0
     compared_pairs = 0
     for i, item_a in enumerate(informative):
         for item_b in informative[i + 1 :]:
             compared_pairs += 1
-            if item_a.parent_id == item_b.image_id or item_b.parent_id == item_a.image_id:
+            if pair_is_parent_child(item_a, item_b):
                 continue
             if cache[item_a.image_id]["kind"] == "chart_or_label" or cache[item_b.image_id]["kind"] == "chart_or_label":
+                continue
+            if cache[item_a.image_id].get("modality") == "statistical_plot" or cache[item_b.image_id].get("modality") == "statistical_plot":
                 continue
             if min(cache[item_a.image_id]["image"].size) < 80 or min(cache[item_b.image_id]["image"].size) < 80:
                 continue
@@ -1856,7 +2242,7 @@ def analyze_images(
         for item in informative:
             image = cache[item.image_id]["image"]
             kind = cache[item.image_id]["kind"]
-            if kind == "chart_or_label" or min(image.size) < 80:
+            if kind == "chart_or_label" or cache[item.image_id].get("modality") == "statistical_plot" or min(image.size) < 80:
                 continue
             if item.source == "page_render":
                 continue
@@ -1865,37 +2251,78 @@ def analyze_images(
             if item.source != "panel" and has_panels:
                 continue
             cache[item.image_id]["feat"] = extract_local_features(image)
-            # Flip copies are matched only after an identity check fails, but caching them
-            # once avoids re-extracting SIFT features inside the pair loop.
-            cache[item.image_id]["feat_h"] = extract_local_features(ImageOps.mirror(image))
-            cache[item.image_id]["feat_v"] = extract_local_features(ImageOps.flip(image))
             cache[item.image_id]["thumb"] = gray_thumb_vector(image)
-            cache[item.image_id]["thumbs_flip"] = (
-                cache[item.image_id]["thumb"],
-                gray_thumb_vector(ImageOps.mirror(image)),
-                gray_thumb_vector(ImageOps.flip(image)),
-            )
             feature_items.append(item)
     already = {(p["image_a"], p["image_b"]) for p in reuse_pairs} | {(p["image_b"], p["image_a"]) for p in reuse_pairs}
     candidate_pairs: list[tuple[ExtractedImage, ExtractedImage]] = []
+    vote_map: dict[tuple[str, str], int] = {}
+    vote_map = descriptor_vote_pairs(feature_items, cache, key="feat") if HAS_CV2 else {}
+    # Modest panel counts can also query flipped descriptors so rotated/flipped crops are retrieved.
+    if HAS_CV2 and 2 <= len(feature_items) <= 48:
+        for item in feature_items:
+            image = cache[item.image_id]["image"]
+            cache[item.image_id]["feat_h"] = extract_local_features(ImageOps.mirror(image))
+            cache[item.image_id]["feat_v"] = extract_local_features(ImageOps.flip(image))
+        for key in ("feat_h", "feat_v"):
+            # Query unflipped descriptors against a flipped gallery to retrieve mirrored crops.
+            for pair_ids, count in descriptor_vote_pairs(feature_items, cache, key=key, query_key="feat").items():
+                vote_map[pair_ids] = max(vote_map.get(pair_ids, 0), count)
+    elif HAS_CV2:
+        # Larger papers: extract flips only for panels that already have identity votes.
+        voted_ids = {image_id for pair in vote_map for image_id in pair}
+        for item in feature_items:
+            if item.image_id not in voted_ids:
+                continue
+            image = cache[item.image_id]["image"]
+            cache[item.image_id]["feat_h"] = extract_local_features(ImageOps.mirror(image))
+            cache[item.image_id]["feat_v"] = extract_local_features(ImageOps.flip(image))
+    by_id = {item.image_id: item for item in feature_items}
+    seen_pairs: set[tuple[str, str]] = set()
+    for (id_a, id_b), _votes in sorted(vote_map.items(), key=lambda kv: kv[1], reverse=True):
+        item_a = by_id.get(id_a)
+        item_b = by_id.get(id_b)
+        if item_a is None or item_b is None:
+            continue
+        if pair_is_parent_child(item_a, item_b):
+            continue
+        ordered = (item_a.image_id, item_b.image_id)
+        if ordered in already or (ordered[1], ordered[0]) in already or ordered in seen_pairs:
+            continue
+        image_a = cache[item_a.image_id]["image"]
+        image_b = cache[item_b.image_id]["image"]
+        if not appearance_compatible(
+            image_a,
+            image_b,
+            cache[item_a.image_id]["kind"],
+            cache[item_b.image_id]["kind"],
+        ):
+            continue
+        seen_pairs.add(ordered)
+        candidate_pairs.append((item_a, item_b))
+    # Keep a cheap sibling-panel fallback when descriptor votes are sparse.
     for i, item_a in enumerate(feature_items):
         for item_b in feature_items[i + 1 :]:
-            if item_a.parent_id == item_b.image_id or item_b.parent_id == item_a.image_id:
+            if pair_is_parent_child(item_a, item_b):
                 continue
-            if (item_a.image_id, item_b.image_id) in already:
+            ordered = (item_a.image_id, item_b.image_id)
+            if ordered in already or (ordered[1], ordered[0]) in already or ordered in seen_pairs:
                 continue
             same_parent = bool(item_a.parent_id) and item_a.parent_id == item_b.parent_id
+            if not same_parent:
+                continue
             image_a = cache[item_a.image_id]["image"]
             image_b = cache[item_b.image_id]["image"]
-            # Partial overlaps can shift the shared field, so sibling panels use a lower coarse gate.
-            gray_floor = 0.22 if same_parent else 0.40
             gray = gray_thumb_correlation(
                 image_a,
                 image_b,
                 cache[item_a.image_id].get("thumb"),
-                cache[item_b.image_id].get("thumbs_flip"),
+                (
+                    cache[item_b.image_id]["thumb"],
+                    gray_thumb_vector(ImageOps.mirror(image_b)),
+                    gray_thumb_vector(ImageOps.flip(image_b)),
+                ),
             )
-            if gray < gray_floor:
+            if gray < 0.22:
                 continue
             if not appearance_compatible(
                 image_a,
@@ -1904,6 +2331,7 @@ def analyze_images(
                 cache[item_b.image_id]["kind"],
             ):
                 continue
+            seen_pairs.add(ordered)
             candidate_pairs.append((item_a, item_b))
 
     def _match_candidate(pair_items: tuple[ExtractedImage, ExtractedImage]) -> tuple[ExtractedImage, ExtractedImage, dict[str, Any] | None]:
@@ -1932,14 +2360,22 @@ def analyze_images(
         if not match:
             continue
         kind = "flipped_partial_overlap" if match["transform"] != "identity" else "local_feature_overlap"
+        same_page = item_a.page == item_b.page
+        same_parent = bool(item_a.parent_id) and item_a.parent_id == item_b.parent_id
+        severity = "high" if match["inliers"] >= 24 else "medium"
+        # Within-page spatial H&E / sibling tiles are review candidates, not automatic high-confidence reuse.
+        if same_page and same_parent and severity == "high":
+            severity = "medium"
         pair = {
             "image_a": item_a.image_id,
             "image_b": item_b.image_id,
             "page_a": item_a.page,
             "page_b": item_b.page,
             "kind": kind,
-            "severity": "high" if match["inliers"] >= 24 else "medium",
+            "severity": severity,
             "feature_match": match,
+            "descriptor_votes": vote_map.get((item_a.image_id, item_b.image_id))
+            or vote_map.get((item_b.image_id, item_a.image_id)),
             "note": "Candidate local-feature overlap/flip; visual inspection required.",
         }
         sheet = compare_dir / f"{item_a.image_id}__{item_b.image_id}.png"
@@ -1991,7 +2427,7 @@ def analyze_images(
         # ELA on charts, labels, fluorescence rings, and multi-panel composites is noisy.
         if item.source in {"embedded", "page_render"}:
             continue
-        if not ela_region_ok(image):
+        if cache[item.image_id].get("modality") == "statistical_plot" or not ela_region_ok(image):
             continue
         # Tiny fragments create unstable ELA spikes.
         if min(image.size) < 120:
@@ -2042,6 +2478,7 @@ def analyze_images(
             "splice_candidates": len(splice_flags),
             "pairs_considered": compared_pairs,
             "pairs_prefiltered": promising_pairs,
+            "descriptor_candidate_pairs": len(candidate_pairs) if HAS_CV2 else 0,
             "opencv_available": HAS_CV2,
         },
         artifacts=artifacts,

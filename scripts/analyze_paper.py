@@ -29,17 +29,88 @@ DIMENSIONS = {
 }
 
 
+HIGH_CONFIDENCE_TYPES = {
+    "retraction_notice",
+    "grim_inconsistency",
+    "grimmer_inconsistency",
+    "templated_decimal_sequence",
+    "constant_difference",
+    "identical_sequence",
+    "image_reuse",
+}
+INFORMATIONAL_TYPES = {
+    "publication_timeline",
+    "author_publication_volume",
+    "unresolved_reference_doi",
+    "correction_notice",
+    "p_value_clustering",
+    "identical_sds",
+    "sd_fixed_percent_of_mean",
+    "welch_marker_mismatch",
+    "percent_count_mismatch",
+    "subgroup_count_mismatch",
+    "image_splicing",
+    "trailing_digit_anomaly",
+}
+
+
+def _finding_is_high_confidence(item: dict[str, Any]) -> bool:
+    if item.get("severity") != "high":
+        return False
+    finding_type = str(item.get("type") or "")
+    if finding_type == "retraction_notice":
+        return True
+    if finding_type == "image_reuse":
+        evidence = item.get("evidence") or {}
+        if evidence.get("possible_zoomed_inset"):
+            return False
+        return True
+    if finding_type in HIGH_CONFIDENCE_TYPES:
+        return True
+    if finding_type == "trailing_digit_anomaly":
+        evidence = item.get("evidence") or {}
+        return float(evidence.get("digit5_share") or 0) >= 0.22 or float(evidence.get("top_share") or 0) >= 0.22
+    return False
+
+
 def screening_level(findings: list[dict[str, Any]]) -> dict[str, str]:
-    high = sum(1 for f in findings if f.get("severity") == "high")
-    medium = sum(1 for f in findings if f.get("severity") == "medium")
-    dims = {f.get("dimension") for f in findings}
-    if high >= 2 or (high >= 1 and len(dims) >= 3):
+    high_conf = [item for item in findings if _finding_is_high_confidence(item)]
+    retraction = any(item.get("type") == "retraction_notice" for item in findings)
+    cross_figure_reuse = [
+        item
+        for item in findings
+        if item.get("type") == "image_reuse"
+        and item.get("severity") in {"high", "medium"}
+        and (item.get("evidence") or {}).get("page_a") != (item.get("evidence") or {}).get("page_b")
+        and not (item.get("evidence") or {}).get("possible_zoomed_inset")
+    ]
+    strong_data = [
+        item
+        for item in high_conf
+        if item.get("type")
+        in {
+            "templated_decimal_sequence",
+            "constant_difference",
+            "identical_sequence",
+            "grim_inconsistency",
+            "grimmer_inconsistency",
+            "trailing_digit_anomaly",
+        }
+    ]
+    review_candidates = [
+        item
+        for item in findings
+        if item.get("severity") in {"high", "medium"}
+        and item.get("type") not in INFORMATIONAL_TYPES
+        and not (item.get("evidence") or {}).get("possible_zoomed_inset")
+    ]
+    if retraction or len(high_conf) >= 2 or (cross_figure_reuse and strong_data):
         return {
             "code": "review_strongly",
             "zh": "多项独立筛查信号，建议正式人工复核",
             "en": "Multiple independent screening signals; formal human review recommended",
         }
-    if high >= 1 or medium >= 2:
+    if high_conf or cross_figure_reuse or review_candidates:
         return {
             "code": "review",
             "zh": "存在需要人工复核的筛查信号",
@@ -47,12 +118,12 @@ def screening_level(findings: list[dict[str, Any]]) -> dict[str, str]:
         }
     if findings:
         return {
-            "code": "notes",
-            "zh": "仅见轻度信号，可能为技术噪声或无心之失",
-            "en": "Only mild signals; may be technical noise or honest error",
+            "code": "low",
+            "zh": "仅见轻度或提示性信号，可能为技术噪声或无心之失",
+            "en": "Only mild or informational signals; may be technical noise or honest error",
         }
     return {
-        "code": "none",
+        "code": "clean",
         "zh": "本次自动筛查未触发明显信号",
         "en": "No prominent signals in this automated screening pass",
     }

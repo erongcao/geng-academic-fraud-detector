@@ -36,8 +36,10 @@ python3 scripts/lit_checker.py --pdf PAPER.pdf [--doi DOI] [--pmid PMID] [--auth
 - `exact_or_near_duplicate`：像素或哈希几乎一致。
 - `transformed_reuse`：旋转或翻转后仍高度相似。
 - `cropped_or_scaled_overlap`：互相关提示裁剪/缩放重叠。
-- `local_feature_overlap`：局部关键点经 RANSAC 几何验证后，支持部分视野重叠。重叠视野会对齐后再比较相似度。对比图框出内点区域。
+- `local_feature_overlap`：局部关键点经 RANSAC 几何验证后，支持部分视野重叠。重叠视野会对齐后再比较相似度。对比图框出内点区域。v1.1.0 用全文 RootSIFT 索引检索这些配对，包括整图 pHash 会漏掉的跨图 20–50% 裁剪重叠。
 - `flipped_partial_overlap`：同一局部特征检查在水平或垂直翻转后匹配。
+- 同一页上同一图像的重复 PDF 提取会先合并；整图不会与其自身拆出的子面板互相比对。
+- Kaplan–Meier 曲线及其他统计图不进入显微复用和 ELA 警报。
 - 不同荧光通道下的同一结构不会记为复用。
 - 同一视野的多通道免疫荧光拆分（如仅 DAPI 对 Merge、仅红对仅绿）视为预期通道图，不记为未披露复用。
 - 浅色背景的 UMAP / t-SNE / 散点 / 柱状 / 小提琴等统计图不进入显微复用和 ELA 拼接警报。
@@ -63,7 +65,8 @@ python3 scripts/lit_checker.py --pdf PAPER.pdf [--doi DOI] [--pmid PMID] [--auth
 - `constant_difference` / `constant_ratio` / `linear_relationship`：两列呈恒定差值、恒定比值或近似直线 `y ≈ a*x + b`。真实测量值的小数偏移（如 `+0.3`、`-0.15`）会排在前面；时间/天数、单调序号和整数步长列会被过滤。
 - `templated_decimal_sequence`：不同组整数部分不同，但小数部分序列高度重复。`.00` / `.50` 这类四舍五入数据不会触发。
 - `sd_fixed_percent_of_mean`：报告 SD 接近均值的固定百分比。
-- `percent_count_mismatch` / `subgroup_count_mismatch`：Table 1 风格的 `n (%)` 与人数不符，或亚组人数之和不等于报告总 n。检查前会去掉参考文献、书目和致谢；`93–110 (2020)` 这类页码+年份不会当作 `n (%)`。
+- `percent_count_mismatch` / `subgroup_count_mismatch`：Table 1 风格的 `n (%)` 与人数不符，或亚组人数之和不等于报告总 n。检查前会去掉参考文献、书目和致谢；`93–110 (2020)` 这类页码+年份不会当作 `n (%)`。Table 1 中的裸整数总数（如 `86`、`Total 86`、`Cases (86)`）可作为分母。`T3 (42.55%)`、`Stage II (30.1%)` 这类分期表述不会当作 `n (%)`。
+- 综合筛查等级为 `clean`、`low`、`review`、`review_strongly`。轻度末位数字偏斜等提示性信号本身不会把论文升为 `review_strongly`。
 - `trailing_digit_anomaly`：末位数字明显偏离均匀分布。`--source-data` 会把 `.xlsx` / `.csv` 中的小数测量值纳入该检查，并给出各数字计数与比例。触发需同时满足统计显著和实际集中度阈值，大规模且接近均匀的 scRNA-seq 表不会因 11–13% 的首位数字份额被标记。
 - `near_identical_sequence` 会忽略统计输出列（`p_val`、`padj`、`pct.1`、`pct.2`、`logfc` 等）和 marker gene 汇总列之间的良性近似匹配。
 - 超过 2,000 行的长数值列不再整表跳过，而是做 O(N) 整列筛查：完全相同、恒定差值、恒定比值、模板化小数和末位数字。已筛查的大表写入 `large_sheets_tiered_screened`。仅当超过约 50 万行或 500 个数值列时才跳过，并写入 `skipped_large_sheets`。
@@ -79,6 +82,7 @@ python3 scripts/lit_checker.py --pdf PAPER.pdf [--doi DOI] [--pmid PMID] [--auth
 - `publication_timeline` / `author_publication_volume`：粗粒度时间线或发文量信号。
 - 超时、离线、HTTP 429 只会出现在 `warnings` 中。
 - PDF 文本把文章 DOI 粘到后文（如 `10.1038/s41467-024-53104-9.Correspondence`）时，会先清理再查询 Crossref / PubMed。
+- 不成对的末尾 `)`、`]`、`.`、`,` 会被去掉；Elsevier DOI 内部成对括号（如 `10.1016/S0140-6736(20)30183-5`）会保留。
 
 ## 建议复核顺序
 

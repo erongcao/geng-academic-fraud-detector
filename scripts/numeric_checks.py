@@ -20,10 +20,47 @@ from scipy import stats
 NUM = r"[-+]?(?:\d+\.\d+|\.\d+|\d+)"
 NUM_TOKEN = r"[-+]?(?:\d+\.\d+|\.\d+|\d+)(?:[eE][-+]?\d+)?"
 N_PERCENT_RE = re.compile(
-    rf"(?P<count>\d+)\s*[\(（]\s*(?P<pct>{NUM})\s*(?P<pct_sign>%?)\s*[\)）]"
+    rf"(?<![A-Za-z0-9])(?P<count>\d+)\s*[\(（]\s*(?P<pct>{NUM})\s*(?P<pct_sign>%?)\s*[\)）]"
 )
 N_VALUE = r"\d{1,3}(?:,\d{3})+|\d+"
 TOTAL_N_RE = re.compile(rf"\b(?:n|N)\s*=\s*({N_VALUE})\b")
+TABLE1_HEADER_RE = re.compile(r"(?i)\btable\s*1\b")
+BARE_TOTAL_LINE_RE = re.compile(r"^\s*(\d{2,5})\s*$")
+LABELED_TOTAL_RE = re.compile(
+    rf"(?i)\b(?:total|all cases|cases|patients|subjects|samples)\b(?:\s*[:=]?\s*|\s*[\(（]\s*)({N_VALUE})(?:\s*[\)）])?"
+)
+STAGING_PERCENT_RE = re.compile(
+    r"(?i)\b(?:t[0-4][a-c]?|n[0-3]|m[01]|stage\s*[0-4ivx]+|[ivx]{1,4})\s*[\(（]\s*\d+(?:\.\d+)?\s*%"
+)
+PLAIN_CONTROL_LABELS = {
+    "control",
+    "ctrl",
+    "dmso",
+    "mock",
+    "vehicle",
+    "untreated",
+    "baseline",
+    "sham",
+    "scramble",
+    "nc",
+    "negative control",
+    "negative_control",
+}
+AXIS_OR_ID_TOKENS = (
+    "time",
+    "day",
+    "days",
+    "week",
+    "hour",
+    "concentration",
+    "dose",
+    "patient",
+    "patient_id",
+    "patient-id",
+    "sample_id",
+    "subject",
+    "metadata",
+)
 BACK_MATTER_RE = re.compile(
     r"(?im)^[ \t]*(references|bibliography|acknowledgements|acknowledgments|reference list)[ \t]*$"
 )
@@ -666,6 +703,36 @@ def _same_extracted_run(a: dict[str, Any], b: dict[str, Any], va: np.ndarray, vb
     )
 
 
+def _series_column_key(column: dict[str, Any]) -> tuple[str, str]:
+    return (str(column.get("source") or ""), str(column.get("label") or ""))
+
+
+def _plain_label(column: dict[str, Any]) -> str:
+    return str(column.get("label") or "").strip().lower().replace("-", "_")
+
+
+def _looks_like_axis_or_id_column(column: dict[str, Any]) -> bool:
+    label = _plain_label(column)
+    if label in {tok.replace(" ", "_") for tok in AXIS_OR_ID_TOKENS}:
+        return True
+    blob = _column_blob(column)
+    return any(tok in blob for tok in ("patient_id", "patient-id", "sample_id", "subject_id"))
+
+
+def _looks_like_plain_control_column(column: dict[str, Any]) -> bool:
+    label = _plain_label(column).replace("_", " ")
+    return label in PLAIN_CONTROL_LABELS or label.replace(" ", "_") in PLAIN_CONTROL_LABELS
+
+
+def noise_shared_control_pair(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """Repeated Control/DMSO/axis/ID columns are expected, not high-severity reuse."""
+    if _series_id(a) == _series_id(b) or _series_column_key(a) == _series_column_key(b):
+        return True
+    if _looks_like_axis_or_id_column(a) or _looks_like_axis_or_id_column(b):
+        return True
+    return _looks_like_plain_control_column(a) and _looks_like_plain_control_column(b)
+
+
 def _first_diff_signature(values: np.ndarray, k: int = 6) -> tuple[float, ...] | None:
     if values.size < 4:
         return None
@@ -749,7 +816,7 @@ def compare_long_numeric_series(columns: list[dict[str, Any]]) -> list[dict[str,
                 vb = b["_values"]
                 if va.size != vb.size:
                     continue
-                if _same_extracted_run(a, b, va, vb):
+                if _same_extracted_run(a, b, va, vb) or noise_shared_control_pair(a, b):
                     continue
                 record = {**_pair_record(a, b, va, vb), "tier": "long_column", "overlap": int(va.size)}
                 if kind == "identical_sequence":
@@ -832,19 +899,7 @@ def compare_numeric_series(columns: list[dict[str, Any]]) -> list[dict[str, Any]
                 frac_multi_buckets.setdefault(tuple(sorted(parts)), []).append(idx)
         length_buckets.setdefault(int(values.size), []).append(idx)
 
-        split = _split_group_fractional_match(column)
-        if split and not _skip_self_split_template(column):
-            _append_flag(
-                flags,
-                seen,
-                {
-                    "series_a": _series_id(column),
-                    "series_b": _series_id(column),
-                    "n_a": int(values.size),
-                    "n_b": int(values.size),
-                    **split,
-                },
-            )
+        # Do not emit self-comparisons of one extracted column against itself.
 
     def _consider_pair(i: int, j: int, *, expensive: bool) -> None:
         if i == j:
@@ -855,7 +910,9 @@ def compare_numeric_series(columns: list[dict[str, Any]]) -> list[dict[str, Any]
         b = prepared[j]
         va = a["_values"]
         vb = b["_values"]
-        if _same_extracted_run(a, b, va, vb):
+        if _same_extracted_run(a, b, va, vb) or noise_shared_control_pair(a, b):
+            return
+        if _series_id(a) == _series_id(b):
             return
         record = _pair_record(a, b, va, vb)
 
@@ -1572,16 +1629,31 @@ def _table1_percent_match_ok(line: str, match: re.Match[str], text_window: str) 
         return False
     if re.fullmatch(r"(?:19|20)\d{2}", pct_token or ""):
         return False
-    if has_percent:
-        return True
-    # Without %, require Table-1 context and a plausible percentage, never a year.
-    if not TABLE1_CONTEXT_RE.search(text_window) and not TABLE1_CONTEXT_RE.search(line):
-        return False
-    try:
-        pct = parse_number(pct_token)
-    except ValueError:
-        return False
-    return 0.0 <= pct <= 100.0
+    if STAGING_PERCENT_RE.search(line):
+        # Clinical staging prose such as "T3 (42.55%)" or "Stage II (30.1%)" is not n (%).
+        prefix = line[: match.start()]
+        if re.search(r"(?i)(?:t[0-4][a-c]?|n[0-3]|m[01]|stage\s*[0-4ivx]+|[ivx]{1,4})\s*$", prefix):
+            return False
+        if re.search(r"(?i)\b(?:t[0-4]|stage)\b", line) and not TABLE1_CONTEXT_RE.search(line):
+            return False
+    # Require an explicit percent sign so mean (SD) values are not treated as n (%).
+    return bool(has_percent)
+
+
+def _parse_table_total(line: str, *, in_table1: bool) -> int | None:
+    total = TOTAL_N_RE.search(line)
+    if total:
+        return parse_sample_size(total.group(1))
+    labeled = LABELED_TOTAL_RE.search(line)
+    if labeled:
+        return parse_sample_size(labeled.group(1))
+    if in_table1:
+        bare = BARE_TOTAL_LINE_RE.match(line)
+        if bare:
+            value = parse_sample_size(bare.group(1))
+            if value is not None and 8 <= value <= 20000:
+                return value
+    return None
 
 
 def table1_checks(text: str) -> list[dict[str, Any]]:
@@ -1591,22 +1663,35 @@ def table1_checks(text: str) -> list[dict[str, Any]]:
     current_n = None
     subgroup_counts: list[int] = []
     subgroup_line = None
+    in_table1 = False
+    table1_n = None
     for idx, line in enumerate(lines):
         window = "\n".join(lines[max(0, idx - 3) : idx + 1])
-        total = TOTAL_N_RE.search(line)
-        if total:
+        if TABLE1_HEADER_RE.search(line):
+            in_table1 = True
+            table1_n = None
+            # A methods-section n such as n = 4 must not leak into Table 1.
+            current_n = None
+            subgroup_counts = []
+        parsed_total = _parse_table_total(line, in_table1=in_table1)
+        if parsed_total:
             if current_n is not None and subgroup_counts:
-                if sum(subgroup_counts) != current_n and len(subgroup_counts) >= 2:
+                total = sum(subgroup_counts)
+                multi_partition = any(abs(total - k * current_n) <= 1 for k in (2, 3, 4))
+                plausible = current_n * 0.5 <= total <= current_n * 1.35
+                if total != current_n and len(subgroup_counts) >= 2 and not multi_partition and plausible:
                     flags.append(
                         {
                             "kind": "subgroup_count_mismatch",
                             "reported_n": current_n,
-                            "subgroup_sum": sum(subgroup_counts),
+                            "subgroup_sum": total,
                             "counts": subgroup_counts,
                             "line": subgroup_line,
                         }
                     )
-            current_n = parse_sample_size(total.group(1))
+            current_n = parsed_total
+            if in_table1 and (table1_n is None or parsed_total >= table1_n):
+                table1_n = parsed_total
             subgroup_counts = []
             subgroup_line = line
         for match in N_PERCENT_RE.finditer(line):
@@ -1614,8 +1699,11 @@ def table1_checks(text: str) -> list[dict[str, Any]]:
                 continue
             count = int(match.group("count"))
             pct = parse_number(match.group("pct"))
-            if current_n:
-                expected = 100.0 * count / current_n
+            denom = current_n or table1_n
+            if denom:
+                if count > denom:
+                    continue
+                expected = 100.0 * count / denom
                 if abs(expected - pct) > 0.6 and abs(expected - pct) / max(expected, 1e-6) > 0.08:
                     flags.append(
                         {
@@ -1623,19 +1711,25 @@ def table1_checks(text: str) -> list[dict[str, Any]]:
                             "count": count,
                             "reported_percent": pct,
                             "expected_percent": round(expected, 2),
-                            "n": current_n,
+                            "n": denom,
                             "line": line.strip(),
                         }
                     )
             subgroup_counts.append(count)
             subgroup_line = line
-    if current_n is not None and subgroup_counts and len(subgroup_counts) >= 2:
-        if sum(subgroup_counts) != current_n:
+        if in_table1 and idx + 1 < len(lines) and TABLE1_HEADER_RE.search(lines[idx + 1] or ""):
+            in_table1 = False
+    denom = current_n or table1_n
+    if denom is not None and subgroup_counts and len(subgroup_counts) >= 2:
+        total = sum(subgroup_counts)
+        multi_partition = any(abs(total - k * denom) <= 1 for k in (2, 3, 4))
+        plausible = denom * 0.5 <= total <= denom * 1.35
+        if total != denom and not multi_partition and plausible:
             flags.append(
                 {
                     "kind": "subgroup_count_mismatch",
-                    "reported_n": current_n,
-                    "subgroup_sum": sum(subgroup_counts),
+                    "reported_n": denom,
+                    "subgroup_sum": total,
                     "counts": subgroup_counts,
                     "line": subgroup_line,
                 }
