@@ -70,22 +70,48 @@ R_RE = re.compile(
     rf"\br\s*\(\s*(?P<df>\d+)\s*\)\s*=\s*(?P<stat>{NUM})\s*[,;]?\s*p\s*(?P<op>[=<>]+)\s*(?P<p>{NUM})",
     re.IGNORECASE,
 )
+N_VALUE = r"(?:\d{1,3}(?:,\d{3})+|\d+)"
 MEAN_SD_RE = re.compile(
-    rf"(?P<mean>{NUM})\s*(?:±|\+/-|\+\/-)\s*(?P<sd>{NUM})(?:[^\n]{{0,40}}?\bn\s*=\s*(?P<n>\d+))?",
+    rf"(?P<mean>{NUM})\s*(?:±|\+/-|\+\/-)\s*(?P<sd>{NUM})(?:[^\n]{{0,40}}?\bn\s*=\s*(?P<n>{N_VALUE})\b)?",
     re.IGNORECASE,
 )
 MEAN_N_RE = re.compile(
-    rf"(?:mean|均值|M)\s*[=:]\s*(?P<mean>{NUM}).{{0,40}}?\bn\s*=\s*(?P<n>\d+)",
+    rf"(?:mean|均值|M)\s*[=:]\s*(?P<mean>{NUM}).{{0,40}}?\bn\s*=\s*(?P<n>{N_VALUE})\b",
     re.IGNORECASE,
 )
-N_RE = re.compile(r"\bn\s*=\s*(\d+)", re.IGNORECASE)
+N_RE = re.compile(rf"\bn\s*=\s*({N_VALUE})\b", re.IGNORECASE)
+CONTINUOUS_UNIT_RE = re.compile(
+    r"(?:μmol/L|µmol/L|umol/L|mmol/L|mg/dL|g/L|U/L|IU/L|ng/mL|pg/mL|kPa|mmHg|mL/min|"
+    r"\bTBIL\b|\bDBIL\b|\bALT\b|\bAST\b|\bALP\b|\bGGT\b|\bALB\b|\bIgG\b)",
+    re.IGNORECASE,
+)
+GRIM_MIN_N = 5
 P_VALUE_RE = re.compile(rf"\bp\s*(?P<op>[=<>]+)\s*(?P<p>{NUM})", re.IGNORECASE)
 SD_RE = re.compile(rf"(?:SD|sd|标准差)\s*[=:]\s*(?P<sd>{NUM})")
 NUMBER_RE = re.compile(rf"(?<![\w.])({NUM})(?![\w.])")
 
 
 def parse_number(token: str) -> float:
-    return float(token.strip())
+    return float(token.strip().replace(",", ""))
+
+
+def parse_n_token(token: str | None) -> int | None:
+    if token is None:
+        return None
+    cleaned = str(token).replace(",", "").strip()
+    if not cleaned.isdigit():
+        return None
+    return int(cleaned)
+
+
+def grim_sample_applicable(n: int | None, span: str, context: str = "") -> bool:
+    """GRIM/GRIMMER need integer item scores and a realistic sample size."""
+    if n is None or int(n) < GRIM_MIN_N:
+        return False
+    window = f"{span} {context}"
+    if CONTINUOUS_UNIT_RE.search(window):
+        return False
+    return True
 
 
 def decimal_places(token: str) -> int:
@@ -242,7 +268,9 @@ def parse_reported_tests(text: str) -> list[dict[str, Any]]:
 def parse_means(text: str) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for match in MEAN_SD_RE.finditer(text):
-        n = int(match.group("n")) if match.group("n") else None
+        n = parse_n_token(match.group("n")) if match.group("n") else None
+        start = max(0, match.start() - 48)
+        end = min(len(text), match.end() + 48)
         rows.append(
             {
                 "mean": parse_number(match.group("mean")),
@@ -250,20 +278,25 @@ def parse_means(text: str) -> list[dict[str, Any]]:
                 "sd": parse_number(match.group("sd")),
                 "n": n,
                 "span": match.group(0),
+                "context": text[start:end],
             }
         )
     for match in MEAN_N_RE.finditer(text):
+        start = max(0, match.start() - 48)
+        end = min(len(text), match.end() + 48)
         rows.append(
             {
                 "mean": parse_number(match.group("mean")),
                 "mean_token": match.group("mean"),
                 "sd": None,
-                "n": int(match.group("n")),
+                "n": parse_n_token(match.group("n")),
                 "span": match.group(0),
+                "context": text[start:end],
             }
         )
     # If n is reported globally and a mean±SD lacks n, attach the most common n when unique.
-    ns = [int(x) for x in N_RE.findall(text)]
+    ns = [parse_n_token(x) for x in N_RE.findall(text)]
+    ns = [n for n in ns if n is not None and n >= GRIM_MIN_N]
     unique_ns = sorted(set(ns))
     if len(unique_ns) == 1:
         for row in rows:
@@ -489,6 +522,8 @@ def analyze_text(
     grimmer_results: list[dict[str, Any]] = []
     for idx, row in enumerate(means, start=1):
         if row.get("n") is None:
+            continue
+        if not grim_sample_applicable(row.get("n"), row.get("span") or "", row.get("context") or ""):
             continue
         decimals = decimal_places(row["mean_token"])
         if decimals == 0:

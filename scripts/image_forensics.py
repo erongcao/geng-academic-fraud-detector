@@ -709,6 +709,25 @@ def split_panels(image: Image.Image, min_side: int = MIN_PANEL_SIDE) -> list[Ima
     return panels
 
 
+def is_statistical_plot(image: Image.Image) -> bool:
+    """UMAP / t-SNE / scatter / bar / violin plots: light canvas with sparse colored marks."""
+    rgb = np.asarray(_to_rgb(image), dtype=np.float32)
+    gray = gray_array(image)
+    white = float((gray > 235).mean())
+    black = float((gray < 25).mean())
+    if black >= 0.28 or white < 0.32:
+        return False
+    sat = (rgb.max(axis=2) - rgb.min(axis=2) > 28) & (gray < 242)
+    sat_share = float(sat.mean())
+    mid = float(((gray > 40) & (gray < 220)).mean())
+    # Plots keep a large light canvas; tissue photos occupy more mid-tones.
+    if white >= 0.34 and sat_share >= 0.015 and mid <= 0.62:
+        return True
+    if white >= 0.50 and sat_share >= 0.008 and black < 0.08:
+        return True
+    return False
+
+
 def region_kind(image: Image.Image) -> str:
     """Classify chart/label regions versus continuous-tone microscopy/blot/photo."""
     gray = gray_array(image)
@@ -719,6 +738,8 @@ def region_kind(image: Image.Image) -> str:
     black = float((inner < 25).mean())
     # Charts and text labels are mostly blank canvas with sparse ink.
     if white >= 0.58 and black < 0.25:
+        return "chart_or_label"
+    if is_statistical_plot(image):
         return "chart_or_label"
     if black >= 0.30:
         return "fluorescence"
@@ -1241,6 +1262,81 @@ def channel_profile_distance(image_a: Image.Image, image_b: Image.Image) -> floa
     return float(np.abs(_profile(image_a) - _profile(image_b)).sum())
 
 
+def exclusive_channel_counts(image: Image.Image) -> dict[str, int]:
+    """Count pixels uniquely dominated by one fluorescence channel."""
+    rgb = np.asarray(_to_rgb(image), dtype=np.int16)
+    red, green, blue = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    return {
+        "red": int(((red > green + 18) & (red > blue + 18) & (red > 40)).sum()),
+        "green": int(((green > red + 18) & (green > blue + 18) & (green > 40)).sum()),
+        "blue": int(((blue > red + 18) & (blue > green + 18) & (blue > 40)).sum()),
+    }
+
+
+def occupied_fluorescence_channels(image: Image.Image) -> set[str]:
+    """Channels with a visible fluorescence signal, including overlapping merges."""
+    rgb = np.asarray(_to_rgb(image), dtype=np.float32)
+    names = ("red", "green", "blue")
+    occupied: set[str] = set()
+    for idx, name in enumerate(names):
+        channel = rgb[..., idx]
+        if float(np.percentile(channel, 95)) >= 40 or float((channel > 40).mean()) >= 0.01:
+            occupied.add(name)
+    return occupied
+
+
+def active_fluorescence_channels(image: Image.Image) -> set[str]:
+    """Return RGB channel names that uniquely dominate a non-trivial pixel set."""
+    counts = exclusive_channel_counts(image)
+    total = max(1, sum(counts.values()))
+    active = {name for name, count in counts.items() if count >= 20 and count / total >= 0.04}
+    if active:
+        return active
+    occupied = occupied_fluorescence_channels(image)
+    if occupied:
+        return occupied
+    # Fallback for dim single-channel fields: use whole-image channel means.
+    rgb = np.asarray(_to_rgb(image), dtype=np.float32)
+    means = rgb.mean(axis=(0, 1))
+    order = list(np.argsort(means)[::-1])
+    names = ("red", "green", "blue")
+    if means[order[0]] >= 1.18 * max(float(means[order[1]]), 1e-6) and means[order[0]] >= 3.0:
+        return {names[int(order[0])]}
+    return set()
+
+
+def immunofluorescence_channel_split(image_a: Image.Image, image_b: Image.Image) -> bool:
+    """True when two panels look like expected single-channel vs merge splits of one field."""
+    gray_a = gray_array(image_a)
+    gray_b = gray_array(image_b)
+    dark_a = float((gray_a < 25).mean()) >= 0.30
+    dark_b = float((gray_b < 25).mean()) >= 0.30
+    if not (dark_a and dark_b):
+        return False
+    excl_a = {name for name, count in exclusive_channel_counts(image_a).items() if count >= 20}
+    excl_b = {name for name, count in exclusive_channel_counts(image_b).items() if count >= 20}
+    set_a = excl_a or occupied_fluorescence_channels(image_a) or active_fluorescence_channels(image_a)
+    set_b = excl_b or occupied_fluorescence_channels(image_b) or active_fluorescence_channels(image_b)
+    if not set_a or not set_b:
+        return False
+    if set_a != set_b:
+        return True
+    counts_a = exclusive_channel_counts(image_a)
+    counts_b = exclusive_channel_counts(image_b)
+    # DAPI-only vs a blue-heavy merge: merge carries extra red/green nuclei.
+    extra_a = sum(counts_a[name] for name in ("red", "green", "blue") if name not in set_a)
+    extra_b = sum(counts_b[name] for name in ("red", "green", "blue") if name not in set_b)
+    if len(set_a) == 1 and extra_b >= 25:
+        return True
+    if len(set_b) == 1 and extra_a >= 25:
+        return True
+    occ_a = occupied_fluorescence_channels(image_a)
+    occ_b = occupied_fluorescence_channels(image_b)
+    if occ_a and occ_b and occ_a != occ_b:
+        return True
+    return False
+
+
 def appearance_compatible(
     image_a: Image.Image,
     image_b: Image.Image,
@@ -1250,7 +1346,13 @@ def appearance_compatible(
     """Reject same-structure images whose color channels do not agree."""
     kind_a = kind_a or region_kind(image_a)
     kind_b = kind_b or region_kind(image_b)
+    if kind_a == "chart_or_label" or kind_b == "chart_or_label":
+        return False
+    if immunofluorescence_channel_split(image_a, image_b):
+        return False
     if kind_a == "fluorescence" and kind_b == "fluorescence":
+        if active_fluorescence_channels(image_a) != active_fluorescence_channels(image_b):
+            return False
         return channel_profile_distance(image_a, image_b) <= 0.22
     return color_profile_distance(image_a, image_b) <= 0.28
 

@@ -39,6 +39,8 @@ python3 scripts/lit_checker.py --pdf PAPER.pdf [--doi DOI] [--pmid PMID] [--auth
 - `local_feature_overlap`：局部关键点经 RANSAC 几何验证后，支持部分视野重叠。重叠视野会对齐后再比较相似度。对比图框出内点区域。
 - `flipped_partial_overlap`：同一局部特征检查在水平或垂直翻转后匹配。
 - 不同荧光通道下的同一结构不会记为复用。
+- 同一视野的多通道免疫荧光拆分（如仅 DAPI 对 Merge、仅红对仅绿）视为预期通道图，不记为未披露复用。
+- 浅色背景的 UMAP / t-SNE / 散点 / 柱状 / 小提琴等统计图不进入显微复用和 ELA 拼接警报。
 - 近乎空白、对比度极低或几乎均匀白/灰背景的印迹条带不会进入复用比较。
 - 请打开 `comparisons/` 并排图和 `overlays/` 对齐差分图。对齐重叠区内相同像素为黑色，重叠区外为灰色。红框与蓝点标出匹配内点区域。
 - 仅当同一图中一块面板明显更小、且对齐差分几乎全黑时，才下调为可能的合法放大插图。
@@ -53,16 +55,17 @@ python3 scripts/lit_checker.py --pdf PAPER.pdf [--doi DOI] [--pmid PMID] [--auth
 
 ### 统计与数据
 
-- `grim_inconsistency`：在整数尺度假设下，报告均值与 n 不相容。
-- `grimmer_inconsistency`：在整数尺度与样本 SD 假设下，报告均值和 SD 与 n 不相容。
+- `grim_inconsistency`：在整数尺度假设下，报告均值与 n 不相容。连续临床单位（如 `μmol/L`、`mg/dL`、`U/L`、肝酶等）以及样本量小于 5 的情形会跳过。
+- `grimmer_inconsistency`：在整数尺度与样本 SD 假设下，报告均值和 SD 与 n 不相容。同样适用整数尺度与样本量护栏。
 - `p_value_mismatch`：由报告的 t/F/χ²/r 重算的 p 值与原文不符，或显著性决策翻转。
 - `welch_marker_mismatch`：由均值±SD(n) 重算的 Welch p 值与附近显著性标记不符。
 - `identical_sequence` / `reordered_identical_sequence` / `near_identical_sequence`：源数据或表格序列重复，包括数值相同但顺序不同；长度相差不超过约 15%（至少 3）时会做前缀/后缀/滑动对齐。
 - `constant_difference` / `constant_ratio` / `linear_relationship`：两列呈恒定差值、恒定比值或近似直线 `y ≈ a*x + b`。真实测量值的小数偏移（如 `+0.3`、`-0.15`）会排在前面；时间/天数、单调序号和整数步长列会被过滤。
 - `templated_decimal_sequence`：不同组整数部分不同，但小数部分序列高度重复。`.00` / `.50` 这类四舍五入数据不会触发。
 - `sd_fixed_percent_of_mean`：报告 SD 接近均值的固定百分比。
-- `percent_count_mismatch` / `subgroup_count_mismatch`：Table 1 风格的 `n (%)` 与人数不符，或亚组人数之和不等于报告总 n。
-- `trailing_digit_anomaly`：末位数字明显偏离均匀分布。`--source-data` 会把 `.xlsx` / `.csv` 中的小数测量值纳入该检查，并给出各数字计数与比例。
+- `percent_count_mismatch` / `subgroup_count_mismatch`：Table 1 风格的 `n (%)` 与人数不符，或亚组人数之和不等于报告总 n。检查前会去掉参考文献、书目和致谢；`93–110 (2020)` 这类页码+年份不会当作 `n (%)`。
+- `trailing_digit_anomaly`：末位数字明显偏离均匀分布。`--source-data` 会把 `.xlsx` / `.csv` 中的小数测量值纳入该检查，并给出各数字计数与比例。触发需同时满足统计显著和实际集中度阈值，大规模且接近均匀的 scRNA-seq 表不会因 11–13% 的首位数字份额被标记。
+- `near_identical_sequence` 会忽略统计输出列（`p_val`、`padj`、`pct.1`、`pct.2`、`logfc` 等）和 marker gene 汇总列之间的良性近似匹配。
 - 超过 2,000 行的长数值列不再整表跳过，而是做 O(N) 整列筛查：完全相同、恒定差值、恒定比值、模板化小数和末位数字。已筛查的大表写入 `large_sheets_tiered_screened`。仅当超过约 50 万行或 500 个数值列时才跳过，并写入 `skipped_large_sheets`。
 - `identical_sds`：大量 SD 完全相同。
 - `p_value_clustering`：较多 p 值落在 0.04–0.05。
@@ -75,6 +78,7 @@ python3 scripts/lit_checker.py --pdf PAPER.pdf [--doi DOI] [--pmid PMID] [--auth
 - `unresolved_reference_doi`：抽查的参考文献 DOI 未能解析。
 - `publication_timeline` / `author_publication_volume`：粗粒度时间线或发文量信号。
 - 超时、离线、HTTP 429 只会出现在 `warnings` 中。
+- PDF 文本把文章 DOI 粘到后文（如 `10.1038/s41467-024-53104-9.Correspondence`）时，会先清理再查询 Crossref / PubMed。
 
 ## 建议复核顺序
 

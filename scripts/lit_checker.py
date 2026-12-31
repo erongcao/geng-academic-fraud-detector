@@ -36,6 +36,36 @@ except ImportError:  # pragma: no cover
 
 DOI_RE = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Z0-9]+\b", re.IGNORECASE)
 FIGURE_DOI_RE = re.compile(r"\.(?:g|t|s|fig|table)\d+$", re.IGNORECASE)
+# PDF extractors often glue the article DOI to the next heading, e.g.
+# 10.1038/s41467-024-53104-9.Correspondence
+DOI_GLUED_LABELS = {
+    "correspondence",
+    "published",
+    "received",
+    "accepted",
+    "supplementary",
+    "nature",
+    "open",
+    "abstract",
+    "article",
+    "copyright",
+    "author",
+    "citation",
+    "rights",
+    "license",
+    "licence",
+    "online",
+    "editor",
+    "publisher",
+    "check",
+    "updated",
+    "revised",
+    "available",
+}
+DOI_GLUED_TAIL_RE = re.compile(
+    r"^(?P<doi>10\.\d{4,9}/[-._;()/:A-Za-z0-9]+?)"
+    r"(?:[.\s,;:]+)(?P<label>[A-Z][A-Za-z]{2,})$"
+)
 TITLE_SKIP = {
     "research article",
     "plos one",
@@ -45,7 +75,7 @@ TITLE_SKIP = {
 }
 PMID_RE = re.compile(r"\bPMID[:\s]*(\d{5,9})\b", re.IGNORECASE)
 YEAR_RE = re.compile(r"\b(19|20)\d{2}\b")
-USER_AGENT = "geng-academic-fraud-detector/2.0 (academic integrity screening; mailto:research@example.invalid)"
+USER_AGENT = "geng-academic-fraud-detector/1.0.1 (academic integrity screening; mailto:research@example.invalid)"
 DEFAULT_TIMEOUT = 12
 
 
@@ -65,7 +95,32 @@ def extract_pdf_text(pdf_path: str | Path) -> str:
 def normalize_doi(doi: str) -> str:
     doi = doi.strip()
     doi = re.sub(r"^https?://(dx\.)?doi\.org/", "", doi, flags=re.IGNORECASE)
-    return doi.rstrip(" .;,")
+    doi = doi.rstrip(" .;,")
+    return clean_glued_doi(doi)
+
+
+def clean_glued_doi(doi: str) -> str:
+    """Strip trailing prose glued onto a DOI by PDF text extraction."""
+    token = (doi or "").strip().rstrip(" .;,")
+    if not token:
+        return token
+    # Iteratively peel punctuation + Capitalized English labels.
+    for _ in range(4):
+        match = DOI_GLUED_TAIL_RE.match(token)
+        if not match:
+            break
+        label = match.group("label")
+        stem = match.group("doi").rstrip(" .;,-/")
+        label_l = label.lower()
+        looks_like_label = label_l in DOI_GLUED_LABELS or (
+            label[0].isupper() and label[1:].islower() and len(label) >= 4
+        )
+        if not looks_like_label:
+            break
+        if "/" not in stem or len(stem.split("/", 1)[1]) < 4:
+            break
+        token = stem
+    return token
 
 
 def repair_broken_dois(text: str) -> str:
@@ -104,11 +159,17 @@ def parse_identifiers(text: str) -> dict[str, Any]:
             raw_dois.append(doi)
     plausible = [doi for doi in raw_dois if is_plausible_doi(doi)]
     dois = []
+    seen_clean: set[str] = set()
     for doi in plausible:
         # Drop truncated prefixes when a longer plausible DOI with the same stem is present.
         if any(other.lower().startswith(doi.lower()) and other.lower() != doi.lower() for other in plausible):
             continue
+        key = doi.lower()
+        if key in seen_clean:
+            continue
+        seen_clean.add(key)
         dois.append(doi)
+    dois = prioritize_article_dois(repaired, dois)
     pmids = []
     seen_pmid = set()
     for pmid in PMID_RE.findall(repaired):
@@ -132,6 +193,26 @@ def parse_identifiers(text: str) -> dict[str, Any]:
                         title = f"{title} {nxt}"
             break
     return {"dois": dois, "pmids": pmids, "years": years[:12], "title_guess": title}
+
+
+def prioritize_article_dois(text: str, dois: list[str]) -> list[str]:
+    """Prefer the article's own DOI: earliest mention, then highest frequency."""
+    if not dois:
+        return []
+    blob = text or ""
+    low = blob.lower()
+
+    def _score(doi: str) -> tuple[int, int, int]:
+        key = doi.lower()
+        first = low.find(key)
+        if first < 0:
+            first = 10**9
+        count = low.count(key)
+        # Header DOIs usually appear in the first page of extracted text.
+        early = 0 if first <= 2500 else 1
+        return (early, first, -count)
+
+    return sorted(dois, key=_score)
 
 
 def pubpeer_url(doi: str | None = None, title: str | None = None) -> str:
