@@ -5,7 +5,7 @@
 ## 统一命令
 
 ```bash
-python3 scripts/analyze_paper.py PAPER.pdf --out-dir OUTDIR [--skip-network] [--render-pages] [--csv TABLE.csv] [--json DATA.json] [--source-data FILE ...] [--mineru-dir DIR] [--mineru-url URL]
+python3 scripts/analyze_paper.py PAPER.pdf --out-dir OUTDIR [--skip-network] [--render-pages] [--csv TABLE.csv] [--json DATA.json] [--source-data FILE ...] [--mineru-dir DIR] [--mineru-url URL] [--prng-year YEAR] [--no-prng-check]
 ```
 
 | 参数 | 含义 |
@@ -18,12 +18,14 @@ python3 scripts/analyze_paper.py PAPER.pdf --out-dir OUTDIR [--skip-network] [--
 | `--source-data` | 一个或多个补充 `.xlsx` / `.csv` 源数据文件 |
 | `--mineru-dir` | 已解析的 MinerU 输出目录，读取 Markdown/HTML 表格和提取图 |
 | `--mineru-url` | 可选的本地 MinerU HTTP API，例如 `http://127.0.0.1:8000`。默认关闭。需用户自行安装并启动 MinerU。未配置或不可达时回退到 PDF 解析。也可使用环境变量 `MINERU_API_URL`。 |
+| `--prng-year` | 论文发表/投稿年份。日期种子覆盖 `[year-2, year+1]`；未提供时默认扫描 2022-01-01 至 2026-12-31。 |
+| `--no-prng-check` | 关闭 PRNG 种子反演。默认开启快速筛查。 |
 
 ## 单模块命令
 
 ```bash
 python3 scripts/image_forensics.py PAPER.pdf --out-dir OUTDIR [--render-pages] [--min-side 48]
-python3 scripts/stats_checker.py --pdf PAPER.pdf [--text-file T.txt] [--csv T.csv] [--json T.json] [--source-data FILE ...] --out-dir OUTDIR
+python3 scripts/stats_checker.py --pdf PAPER.pdf [--text-file T.txt] [--csv T.csv] [--json T.json] [--source-data FILE ...] [--prng-year YEAR] [--no-prng-check] --out-dir OUTDIR
 python3 scripts/lit_checker.py --pdf PAPER.pdf [--doi DOI] [--pmid PMID] [--authors "A, B"] [--skip-network] --out-dir OUTDIR
 ```
 
@@ -70,6 +72,8 @@ python3 scripts/lit_checker.py --pdf PAPER.pdf [--doi DOI] [--pmid PMID] [--auth
 - `trailing_digit_anomaly`：末位数字明显偏离均匀分布。`--source-data` 会把 `.xlsx` / `.csv` 中的小数测量值纳入该检查，并给出各数字计数与比例。触发需同时满足统计显著和实际集中度阈值，大规模且接近均匀的 scRNA-seq 表不会因 11–13% 的首位数字份额被标记。
 - `near_identical_sequence` 会忽略统计输出列（`p_val`、`padj`、`pct.1`、`pct.2`、`logfc` 等）和 marker gene 汇总列之间的良性近似匹配。
 - 超过 2,000 行的长数值列不再整表跳过，而是做 O(N) 整列筛查：完全相同、恒定差值、恒定比值、模板化小数和末位数字。已筛查的大表写入 `large_sheets_tiered_screened`。仅当超过约 50 万行或 500 个数值列时才跳过，并写入 `skipped_large_sheets`。
+- `synthetic_uniform_noise`：连续源数据列呈现均匀白噪声形态（超额峰度接近 `-1.2`、相对 Uniform(min, max) 的 KS 距离较小、滞后-1 自相关很弱）。这是低/中优先级复核线索。真实均匀实验设计也可能触发，因此它本身不会把论文升为 `review_strongly`。
+- `prng_seed_match`：发表数值在线性缩放后可由指定发生器与种子复现（`numpy_mt19937`、`numpy_pcg64` 或 `python_random`）。结果给出 generator、seed、匹配数/总数、推断区间和可复现片段。会一并检查空白行间隔，以及同一连续随机流后续列。该信号为高严重程度，并将筛查等级升为 `review_strongly`。
 - `identical_sds`：大量 SD 完全相同。
 - `p_value_clustering`：较多 p 值落在 0.04–0.05。
 - 如有 Markdown / HTML 表格，会一并解析。

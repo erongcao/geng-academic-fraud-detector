@@ -5,7 +5,7 @@
 ## Unified command
 
 ```bash
-python3 scripts/analyze_paper.py PAPER.pdf --out-dir OUTDIR [--skip-network] [--render-pages] [--csv TABLE.csv] [--json DATA.json] [--source-data FILE ...] [--mineru-dir DIR] [--mineru-url URL]
+python3 scripts/analyze_paper.py PAPER.pdf --out-dir OUTDIR [--skip-network] [--render-pages] [--csv TABLE.csv] [--json DATA.json] [--source-data FILE ...] [--mineru-dir DIR] [--mineru-url URL] [--prng-year YEAR] [--no-prng-check]
 ```
 
 | Flag | Meaning |
@@ -18,12 +18,14 @@ python3 scripts/analyze_paper.py PAPER.pdf --out-dir OUTDIR [--skip-network] [--
 | `--source-data` | One or more supplementary `.xlsx` / `.csv` files |
 | `--mineru-dir` | Already-parsed MinerU output directory with Markdown/HTML tables and images |
 | `--mineru-url` | Optional local MinerU HTTP API, for example `http://127.0.0.1:8000`. Default off. You must install and start MinerU yourself. If it is unset or unreachable, the toolkit falls back to the PDF parser. `MINERU_API_URL` is also accepted. |
+| `--prng-year` | Publication/submission year. Date seeds then cover `[year-2, year+1]`; otherwise the default window is 2022-01-01 through 2026-12-31. |
+| `--no-prng-check` | Disable PRNG seed inversion. Fast seed screening is on by default. |
 
 ## Module commands
 
 ```bash
 python3 scripts/image_forensics.py PAPER.pdf --out-dir OUTDIR [--render-pages] [--min-side 48]
-python3 scripts/stats_checker.py --pdf PAPER.pdf [--text-file T.txt] [--csv T.csv] [--json T.json] [--source-data FILE ...] --out-dir OUTDIR
+python3 scripts/stats_checker.py --pdf PAPER.pdf [--text-file T.txt] [--csv T.csv] [--json T.json] [--source-data FILE ...] [--prng-year YEAR] [--no-prng-check] --out-dir OUTDIR
 python3 scripts/lit_checker.py --pdf PAPER.pdf [--doi DOI] [--pmid PMID] [--authors "A, B"] [--skip-network] --out-dir OUTDIR
 ```
 
@@ -70,6 +72,8 @@ Every finding carries `screening_flag: true`. A flag means “worth a human look
 - `trailing_digit_anomaly`: trailing digits depart from a uniform distribution. `--source-data` feeds decimal measurements from `.xlsx` / `.csv` into this check and reports exact digit counts and proportions. A flag requires both statistical significance and a practical concentration threshold, so large near-uniform scRNA-seq sheets are not flagged for 11–13% top-digit shares.
 - `near_identical_sequence` ignores benign matches among statistical output columns (`p_val`, `padj`, `pct.1`, `pct.2`, `logfc`, and similar) and marker-gene summary columns.
 - Numeric columns longer than 2,000 rows are not skipped. They go through an O(N) whole-column screen for exact copies, constant differences, constant ratios, templated decimals, and trailing digits. Those sheets are listed in `large_sheets_tiered_screened`. Only extreme sheets above about 500,000 rows or 500 numeric columns are skipped and recorded in `skipped_large_sheets`.
+- `synthetic_uniform_noise`: a continuous source-data column looks like uniform white noise (excess kurtosis near `-1.2`, small KS distance to Uniform(min, max), weak lag-1 autocorrelation). This is a low/medium review lead. Genuine uniform experimental designs can trigger it, so it does not by itself raise a paper to `review_strongly`.
+- `prng_seed_match`: published values reproduce a named generator and seed (`numpy_mt19937`, `numpy_pcg64`, or `python_random`) after linear scaling. The finding reports generator, seed, matched/total counts, inferred range, and a reproducible snippet. Blank-row gaps and later columns drawn from the same continued stream are checked together. This is high severity and raises the screening level to `review_strongly`.
 - `identical_sds`: many SDs are exactly the same.
 - `p_value_clustering`: many p-values fall in 0.04–0.05.
 - Markdown and HTML tables are parsed when present.

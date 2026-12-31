@@ -37,6 +37,7 @@ HIGH_CONFIDENCE_TYPES = {
     "constant_difference",
     "identical_sequence",
     "image_reuse",
+    "prng_seed_match",
 }
 INFORMATIONAL_TYPES = {
     "publication_timeline",
@@ -51,6 +52,7 @@ INFORMATIONAL_TYPES = {
     "subgroup_count_mismatch",
     "image_splicing",
     "trailing_digit_anomaly",
+    "synthetic_uniform_noise",
 }
 
 
@@ -95,8 +97,10 @@ def screening_level(findings: list[dict[str, Any]]) -> dict[str, str]:
             "grim_inconsistency",
             "grimmer_inconsistency",
             "trailing_digit_anomaly",
+            "prng_seed_match",
         }
     ]
+    prng_proof = any(item.get("type") == "prng_seed_match" for item in high_conf)
     review_candidates = [
         item
         for item in findings
@@ -104,7 +108,7 @@ def screening_level(findings: list[dict[str, Any]]) -> dict[str, str]:
         and item.get("type") not in INFORMATIONAL_TYPES
         and not (item.get("evidence") or {}).get("possible_zoomed_inset")
     ]
-    if retraction or len(high_conf) >= 2 or (cross_figure_reuse and strong_data):
+    if retraction or prng_proof or len(high_conf) >= 2 or (cross_figure_reuse and strong_data):
         return {
             "code": "review_strongly",
             "zh": "多项独立筛查信号，建议正式人工复核",
@@ -184,6 +188,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             "- [ ] 核对被标记的均值、n、t/F/χ² 与原文上下文，排除排版或四舍五入造成的差异",
             "- [ ] 将 ELA / 接缝热图与原始 figure 对照，排除压缩伪影",
             "- [ ] 打开 PubPeer / Crossref / PubMed 链接，核对撤稿或更正记录",
+            "- [ ] 若出现 `prng_seed_match`，用报告中的 generator / seed / snippet 独立复算源数据列",
             "- [ ] 区分诚实错误、图片复用与系统性异常；不要仅凭单一信号下结论",
             "",
             "## 局限 / Limitations",
@@ -193,6 +198,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             "- Carlisle 基线均衡检验未实现，避免给出不可靠的自动结论。",
             "- MinerU 为可选输入；未配置或不可达时回退到现有 PDF 解析。",
             "- 统计重算默认双侧检验，且依赖文本解析是否完整。",
+            "- `synthetic_uniform_noise` 只是均匀白噪声形态的复核线索；`prng_seed_match` 才是指定发生器与种子的数值复现。",
             "- 文献接口可能超时、限流或离线；失败不等于论文有问题。",
             "",
             "## 免责声明 / Disclaimer",
@@ -224,6 +230,8 @@ def analyze_paper(
     source_data: list[str | Path] | None = None,
     mineru_dir: str | Path | None = None,
     mineru_url: str | None = None,
+    prng_check: bool = True,
+    prng_year: int | None = None,
 ) -> dict[str, Any]:
     pdf_path = Path(pdf_path)
     out_dir = ensure_dir(out_dir)
@@ -251,6 +259,8 @@ def analyze_paper(
         json_path=json_path,
         source_data=source_data,
         out_dir=out_dir / "stats_module",
+        prng_check=prng_check,
+        prng_year=prng_year,
     )
     lit_result = analyze_literature(text=text, skip_network=skip_network, out_dir=out_dir / "lit_module")
 
@@ -321,6 +331,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--source-data", nargs="+", help="Optional supplementary .xlsx/.csv source-data files")
     parser.add_argument("--mineru-dir", help="Optional already-parsed MinerU output directory")
     parser.add_argument("--mineru-url", help="Optional local MinerU HTTP API base URL; default off")
+    parser.add_argument(
+        "--prng-check",
+        dest="prng_check",
+        action="store_true",
+        default=True,
+        help="Scan source-data columns for PRNG seed inversion (default: on)",
+    )
+    parser.add_argument("--no-prng-check", dest="prng_check", action="store_false", help="Disable PRNG seed inversion")
+    parser.add_argument("--prng-year", type=int, help="Paper year used to bound YYYYMMDD seed search")
     return parser
 
 
@@ -336,6 +355,8 @@ def main(argv: list[str] | None = None) -> int:
         source_data=args.source_data,
         mineru_dir=args.mineru_dir,
         mineru_url=args.mineru_url,
+        prng_check=args.prng_check,
+        prng_year=args.prng_year,
     )
     print(f"Wrote {Path(args.out_dir) / 'report.json'}")
     print(f"Wrote {Path(args.out_dir) / 'report.md'}")

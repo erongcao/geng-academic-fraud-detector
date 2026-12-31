@@ -75,7 +75,7 @@ TITLE_SKIP = {
 }
 PMID_RE = re.compile(r"\bPMID[:\s]*(\d{5,9})\b", re.IGNORECASE)
 YEAR_RE = re.compile(r"\b(19|20)\d{2}\b")
-USER_AGENT = "geng-academic-fraud-detector/1.1.0 (academic integrity screening; mailto:research@example.invalid)"
+USER_AGENT = "geng-academic-fraud-detector/1.2.0 (academic integrity screening; mailto:research@example.invalid)"
 DEFAULT_TIMEOUT = 12
 
 
