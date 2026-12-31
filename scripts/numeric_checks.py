@@ -1185,7 +1185,7 @@ def _sheet_numeric_shape(rows: list[list[str]]) -> tuple[int, int]:
         row_hits = 0
         for c_idx, cell in enumerate(row):
             token = str(cell).strip()
-            if token and re.fullmatch(NUM_TOKEN, token):
+            if token and coerce_numeric_token(token) is not None:
                 row_hits += 1
                 numeric_cols.add(c_idx)
         if row_hits >= 1:
@@ -1193,15 +1193,30 @@ def _sheet_numeric_shape(rows: list[list[str]]) -> tuple[int, int]:
     return numeric_rows, len(numeric_cols)
 
 
+def coerce_numeric_token(token: str) -> str | None:
+    """Return a plain numeric token, accepting thousands separators and trailing %."""
+    text = str(token).strip().replace("\u00a0", "").replace("−", "-").replace("–", "-")
+    if not text:
+        return None
+    if text.endswith("%"):
+        text = text[:-1].strip()
+    if re.fullmatch(r"[-+]?\d{1,3}(?:,\d{3})+(?:\.\d+)?(?:[eE][-+]?\d+)?", text):
+        text = text.replace(",", "")
+    if re.fullmatch(NUM_TOKEN, text):
+        return text
+    return None
+
+
 def _normalize_sheet_token(token: str) -> str:
     text = str(token).strip()
     if not text:
         return ""
-    if re.fullmatch(NUM_TOKEN, text):
+    numeric = coerce_numeric_token(text)
+    if numeric is not None:
         try:
-            return _cell_token(float(text))
+            return _cell_token(float(numeric))
         except ValueError:
-            return text
+            return numeric
     return text
 
 
@@ -1333,12 +1348,13 @@ def _xlsx_whole_columns(rows: list[list[str]], *, source: str) -> list[dict[str,
         start = 0
         for idx, row in enumerate(rows):
             cell = row[col].strip() if col < len(row) else ""
-            if cell and re.fullmatch(NUM_TOKEN, cell):
+            numeric = coerce_numeric_token(cell) if cell else None
+            if numeric is not None:
                 if not values:
                     start = idx
                     label_bits = _nearby_labels(rows, idx, col)
-                values.append(parse_number(cell))
-                tokens.append(cell)
+                values.append(parse_number(numeric))
+                tokens.append(numeric)
         if len(values) >= 4:
             label = "/".join(label_bits) if label_bits else f"c{col}r{start}"
             columns.append({"source": source, "label": label, "values": values, "tokens": tokens})
@@ -1357,12 +1373,13 @@ def _xlsx_vertical_runs(rows: list[list[str]], *, source: str) -> list[dict[str,
         start = 0
         for idx, row in enumerate(rows + [[]]):
             cell = row[col].strip() if col < len(row) else ""
-            if cell and re.fullmatch(NUM_TOKEN, cell):
+            numeric = coerce_numeric_token(cell) if cell else None
+            if numeric is not None:
                 if not run:
                     start = idx
                     label_bits = _nearby_labels(rows, idx, col)
-                run.append(parse_number(cell))
-                tokens.append(cell)
+                run.append(parse_number(numeric))
+                tokens.append(numeric)
                 continue
             if len(run) >= 4:
                 label = "/".join(label_bits) if label_bits else f"c{col}r{start}"
