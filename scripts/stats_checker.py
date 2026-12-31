@@ -39,6 +39,7 @@ from numeric_checks import (
     tables_to_text,
     welch_marker_checks,
 )
+from prng_checks import extract_pdf_year, screen_source_data_files, uniform_severity
 
 try:
     import pymupdf
@@ -791,6 +792,8 @@ def analyze_inputs(
     json_path: str | Path | None = None,
     source_data: list[str | Path] | None = None,
     out_dir: str | Path | None = None,
+    prng_check: bool = True,
+    prng_year: int | None = None,
 ) -> dict[str, Any]:
     chunks: list[str] = []
     table = None
@@ -888,6 +891,59 @@ def analyze_inputs(
                 evidence=check,
             )
         )
+    year = prng_year if prng_year is not None else extract_pdf_year(pdf)
+    prng_payload = screen_source_data_files(
+        source_data,
+        prng_year=year,
+        enabled=bool(prng_check),
+    )
+    uniform_flags = prng_payload.get("uniform_flags") or []
+    if uniform_flags:
+        severity = uniform_severity(uniform_flags)
+        labels = [f"{item.get('source')}:{item.get('label')}" for item in uniform_flags[:8]]
+        result["findings"].append(
+            finding(
+                finding_id="source-uniform-1",
+                dimension=2,
+                finding_type="synthetic_uniform_noise",
+                severity=severity,
+                summary=(
+                    f"{len(uniform_flags)} source-data column(s) look like synthetic uniform white noise "
+                    f"(excess kurtosis near -1.2, weak lag-1 autocorrelation). "
+                    f"This is a review lead, not a high-severity finding by itself. "
+                    f"Examples: {', '.join(labels)}."
+                ),
+                evidence={"columns": uniform_flags, "n_columns": len(uniform_flags)},
+            )
+        )
+    for idx, match in enumerate(prng_payload.get("seed_matches") or [], start=1):
+        columns = match.get("columns") or []
+        labels = [str(item.get("label") or "") for item in columns]
+        first = columns[0] if columns else {}
+        result["findings"].append(
+            finding(
+                finding_id=f"source-prng-{idx}",
+                dimension=2,
+                finding_type="prng_seed_match",
+                severity="high",
+                summary=(
+                    f"Source-data column(s) {', '.join(labels)} reproduce "
+                    f"{match.get('generator')} seed {match.get('seed')} "
+                    f"({match.get('matched_count')}/{match.get('total_count')} values)."
+                ),
+                evidence={
+                    "generator": match.get("generator"),
+                    "seed": match.get("seed"),
+                    "matched_count": match.get("matched_count"),
+                    "total_count": match.get("total_count"),
+                    "inferred_range": first.get("inferred_range"),
+                    "columns": columns,
+                    "snippet": first.get("snippet"),
+                    "source": match.get("source"),
+                },
+                location=str(match.get("source") or ""),
+            )
+        )
     skipped = source_meta.get("skipped_large_sheets") or []
     tiered = source_meta.get("large_sheets_tiered_screened") or []
     result["metrics"]["source_series"] = len(source_columns)
@@ -895,16 +951,23 @@ def analyze_inputs(
     result["metrics"]["skipped_large_sheets"] = len(skipped)
     result["metrics"]["large_sheets_tiered_screened"] = len(tiered)
     result["metrics"]["source_trailing_digit_flags"] = sum(1 for check in digit_checks if check.get("flagged"))
+    result["metrics"].update(prng_payload.get("metrics") or {})
     result["source_data_flags"] = source_flags
     result["source_trailing_digits"] = digit_checks
+    result["synthetic_uniform_noise"] = uniform_flags
+    result["prng_seed_matches"] = prng_payload.get("seed_matches") or []
     result["skipped_large_sheets"] = skipped
     result["large_sheets_tiered_screened"] = tiered
+    for warning in prng_payload.get("warnings") or []:
+        result.setdefault("warnings", []).append(warning)
     result["input"] = {
         "pdf": str(pdf) if pdf else None,
         "text_file": str(text_file) if text_file else None,
         "csv": str(csv_path) if csv_path else None,
         "json": str(json_path) if json_path else None,
         "source_data": [str(path) for path in source_data] if source_data else [],
+        "prng_check": bool(prng_check),
+        "prng_year": year,
     }
     if out_dir:
         out = ensure_dir(out_dir)
@@ -924,6 +987,24 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="+",
         help="One or more supplementary .xlsx or .csv source-data files",
     )
+    parser.add_argument(
+        "--prng-check",
+        dest="prng_check",
+        action="store_true",
+        default=True,
+        help="Scan source-data columns for PRNG seed inversion (default: on)",
+    )
+    parser.add_argument(
+        "--no-prng-check",
+        dest="prng_check",
+        action="store_false",
+        help="Disable PRNG seed inversion",
+    )
+    parser.add_argument(
+        "--prng-year",
+        type=int,
+        help="Paper publication/submission year; date seeds cover [year-2, year+1]",
+    )
     parser.add_argument("--out-dir", help="Directory for stats_checker.json")
     return parser
 
@@ -940,6 +1021,8 @@ def main(argv: list[str] | None = None) -> int:
         json_path=args.json,
         source_data=args.source_data,
         out_dir=args.out_dir,
+        prng_check=args.prng_check,
+        prng_year=args.prng_year,
     )
     print(json.dumps({"findings": len(result["findings"]), "metrics": result["metrics"]}, ensure_ascii=False, indent=2))
     print(DISCLAIMER)
