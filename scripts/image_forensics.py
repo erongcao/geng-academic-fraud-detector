@@ -99,8 +99,28 @@ def sha256_pixels(image: Image.Image) -> str:
     return hashlib.sha256(rgb.tobytes() + f"{rgb.size}".encode()).hexdigest()
 
 
+def is_blank_or_low_information(image: Image.Image) -> bool:
+    """Near-blank blot strips and uniform gray/white backgrounds are not reuse evidence."""
+    arr = gray_array(image)
+    std = float(arr.std())
+    contrast = float(np.percentile(arr, 95) - np.percentile(arr, 5))
+    median = float(np.median(arr))
+    # Count pixels that depart from the background; faint but real bands still occupy area.
+    informative = float((np.abs(arr - median) >= 18.0).mean())
+    near_uniform = float((np.abs(arr - median) <= 4.0).mean())
+    if std < 3.5 and contrast < 12.0:
+        return True
+    if informative < 0.012 and std < 8.0 and contrast < 20.0:
+        return True
+    if near_uniform >= 0.985 and std < 6.0:
+        return True
+    return False
+
+
 def is_informative(image: Image.Image, min_side: int = MIN_IMAGE_SIDE) -> bool:
     if min(image.size) < min_side:
+        return False
+    if is_blank_or_low_information(image):
         return False
     arr = gray_array(image)
     return float(arr.std()) >= 4.0

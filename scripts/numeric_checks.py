@@ -250,80 +250,654 @@ def numeric_columns_from_table(table: list[list[str]], *, source: str) -> list[d
     return columns
 
 
+MAX_SHEET_NUMERIC_ROWS = 2000
+MAX_SHEET_NUMERIC_COLS = 100
+MAX_SCAN_ROWS = 8000
+MAX_SCAN_COLS = 256
+LENGTH_ALIGN_ABS = 3
+LENGTH_ALIGN_FRAC = 0.15
+MIN_OVERLAP_RATIO = 0.85
+TRAILING_DIGIT_MIN_N = 30
+TEMPLATED_MIN_LEN = 6
+TEMPLATED_MULTISET_MIN_DISTINCT = 8
+
+
 def _series_key(values: list[float], decimals: int = 6) -> tuple[float, ...]:
     return tuple(round(float(v), decimals) for v in values)
 
 
-def compare_numeric_series(columns: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    flags: list[dict[str, Any]] = []
-    for i in range(len(columns)):
-        for j in range(i + 1, len(columns)):
-            a = columns[i]
-            b = columns[j]
-            va = np.asarray(a["values"], dtype=np.float64)
-            vb = np.asarray(b["values"], dtype=np.float64)
-            if va.size < 4 or vb.size < 4:
-                continue
-            if np.allclose(va, va[0]) and np.allclose(vb, vb[0]):
-                continue
-            # The same extracted run can appear twice after row/column scans.
-            if (
-                a["label"] == b["label"]
-                and a["source"].split(":")[0] == b["source"].split(":")[0]
-                and va.size == vb.size
-                and np.allclose(va, vb)
-            ):
-                continue
+def length_difference_allowed(n_a: int, n_b: int) -> bool:
+    min_len = min(n_a, n_b)
+    if min_len < 4:
+        return False
+    return abs(n_a - n_b) <= max(LENGTH_ALIGN_ABS, int(LENGTH_ALIGN_FRAC * min_len))
+
+
+def _overlap_ratio(n_overlap: int, n_a: int, n_b: int) -> float:
+    return n_overlap / max(1, min(n_a, n_b))
+
+
+def aligned_windows(a: np.ndarray, b: np.ndarray) -> list[tuple[np.ndarray, np.ndarray, dict[str, Any]]]:
+    """Return high-overlap alignments, preferring the longest exact window."""
+    if a.size == b.size:
+        return [(a, b, {"offset_a": 0, "offset_b": 0, "overlap": int(a.size), "unequal_length": False})]
+    if not length_difference_allowed(int(a.size), int(b.size)):
+        return []
+    shorter, longer = (a, b) if a.size <= b.size else (b, a)
+    swapped = a.size > b.size
+    windows: list[tuple[np.ndarray, np.ndarray, dict[str, Any]]] = []
+    max_offset = int(longer.size - shorter.size)
+    for offset in range(max_offset + 1):
+        left = longer[offset : offset + shorter.size]
+        meta = {
+            "offset_a": 0 if swapped else offset,
+            "offset_b": offset if swapped else 0,
+            "overlap": int(shorter.size),
+            "unequal_length": True,
+            "overlap_ratio": round(_overlap_ratio(int(shorter.size), int(a.size), int(b.size)), 4),
+        }
+        if swapped:
+            windows.append((left, shorter, meta))
+        else:
+            windows.append((shorter, left, meta))
+    return windows
+
+
+def _best_alignment(
+    a: np.ndarray,
+    b: np.ndarray,
+    predicate,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]] | None:
+    best = None
+    best_score = -1.0
+    for wa, wb, meta in aligned_windows(a, b):
+        score = predicate(wa, wb)
+        if score is None:
+            continue
+        ranked = float(score) + 0.001 * meta["overlap"]
+        if ranked > best_score:
+            best_score = ranked
+            best = (wa, wb, meta)
+    if best is None:
+        return None
+    if best[2].get("unequal_length") and best[2].get("overlap_ratio", 0) < MIN_OVERLAP_RATIO:
+        return None
+    return best
+
+
+def _is_monotonic(values: np.ndarray) -> bool:
+    if values.size < 4:
+        return False
+    diffs = np.diff(values)
+    return bool(np.all(diffs >= -1e-12) or np.all(diffs <= 1e-12))
+
+
+def _is_small_integer_series(values: np.ndarray) -> bool:
+    if values.size == 0:
+        return False
+    if not np.allclose(values, np.round(values), atol=1e-9):
+        return False
+    return float(np.max(np.abs(values))) <= 400
+
+
+def _label_looks_like_axis(column: dict[str, Any]) -> bool:
+    label_l = f"{column.get('source', '')} {column.get('label', '')}".lower()
+    tokens = ("day", "days", "time", "timepoint", "week", "hour", "month", "index", "rank", "μm", "µm", "dose", "conc")
+    return any(tok in label_l for tok in tokens)
+
+
+def _is_index_or_time_series(values: np.ndarray, label: str = "") -> bool:
+    label_l = label.lower()
+    time_tokens = (
+        "day",
+        "days",
+        "time",
+        "timepoint",
+        "week",
+        "hour",
+        "month",
+        "index",
+        "rank",
+        "μm",
+        "um)",
+        "µm",
+        "mm)",
+        "dose",
+        "conc",
+    )
+    if any(tok in label_l for tok in time_tokens) and _is_monotonic(values):
+        return True
+    if _is_small_integer_series(values) and _is_monotonic(values):
+        return True
+    return False
+
+
+def _looks_like_gene_or_go_series(column: dict[str, Any]) -> bool:
+    blob = f"{column.get('source', '')} {column.get('label', '')}".lower()
+    markers = (
+        "go:",
+        "go_",
+        "gsea",
+        "enrich",
+        "pvalue",
+        "p-value",
+        "p.adjust",
+        "padj",
+        "qvalue",
+        "fdr",
+        "rank",
+        "nes",
+        "enrichment",
+        "leading_edge",
+        "gene",
+        "ensembl",
+        "symbol",
+        "term",
+        "ontology",
+        "kegg",
+        "reactome",
+        "promoter",
+        "region (bp)",
+        "(bp)",
+    )
+    return any(marker in blob for marker in markers)
+
+
+def _is_probability_series(values: np.ndarray) -> bool:
+    if values.size < 4:
+        return False
+    return bool(np.all((values >= 0) & (values <= 1)) and np.mean(values < 0.2) >= 0.6)
+
+
+def noise_constant_difference(
+    a: dict[str, Any],
+    b: dict[str, Any],
+    va: np.ndarray,
+    vb: np.ndarray,
+    difference: float,
+) -> bool:
+    """Drop integer-step, index, GO-table, and monotonic time-column offsets."""
+    label = f"{a.get('label', '')} {b.get('label', '')}"
+    if _looks_like_gene_or_go_series(a) or _looks_like_gene_or_go_series(b):
+        return True
+    if _is_index_or_time_series(va, label) or _is_index_or_time_series(vb, label):
+        return True
+    integer_diff = abs(difference - round(difference)) <= 1e-9
+    if integer_diff and _is_small_integer_series(va) and _is_small_integer_series(vb):
+        return True
+    if integer_diff and (_is_monotonic(va) or _is_monotonic(vb)) and _is_small_integer_series(va):
+        return True
+    if _is_probability_series(va) and _is_probability_series(vb):
+        return True
+    return False
+
+
+def _fractional_token(value: float, token: str | None = None) -> str | None:
+    raw = (token or "").strip()
+    if raw and re.fullmatch(NUM, raw) and "." in raw:
+        frac = raw.split(".", 1)[1]
+        return frac if frac else None
+    text = f"{float(value):.12f}".rstrip("0").rstrip(".")
+    if "." not in text:
+        return None
+    return text.split(".", 1)[1]
+
+
+def fractional_parts(column: dict[str, Any], *, min_decimals: int = 2) -> list[str]:
+    values = column.get("values") or []
+    tokens = column.get("tokens") or []
+    parts: list[str] = []
+    for idx, value in enumerate(values):
+        token = tokens[idx] if idx < len(tokens) else None
+        frac = _fractional_token(float(value), token)
+        if frac is None or len(frac) < min_decimals:
+            continue
+        parts.append(frac)
+    return parts
+
+
+def _nontrivial_fractional_diversity(parts: list[str]) -> bool:
+    if len(parts) < TEMPLATED_MIN_LEN:
+        return False
+    trivial = {"0", "00", "000", "5", "50", "500", "0000"}
+    nontrivial = [p for p in parts if p not in trivial and set(p) != {"0"}]
+    if len(nontrivial) < max(4, int(0.6 * len(parts))):
+        return False
+    return len(set(parts)) >= 4
+
+
+def _fractional_match_ratio(a: list[str], b: list[str]) -> float:
+    n = min(len(a), len(b))
+    if n <= 0:
+        return 0.0
+    hits = sum(1 for i in range(n) if a[i] == b[i])
+    return hits / n
+
+
+def _split_group_fractional_match(column: dict[str, Any]) -> dict[str, Any] | None:
+    """Catch templated decimals when two groups sit on one spreadsheet row."""
+    values = [float(v) for v in column.get("values") or []]
+    tokens = list(column.get("tokens") or [])
+    if len(values) < 2 * TEMPLATED_MIN_LEN:
+        return None
+    parts = []
+    kept_values = []
+    for idx, value in enumerate(values):
+        token = tokens[idx] if idx < len(tokens) else None
+        frac = _fractional_token(value, token)
+        if frac is None or len(frac) < 2:
+            parts.append(None)
+        else:
+            parts.append(frac)
+        kept_values.append(value)
+    usable = [p for p in parts if p is not None]
+    if not _nontrivial_fractional_diversity(usable):
+        return None
+    best = None
+    for split in range(TEMPLATED_MIN_LEN, len(values) - TEMPLATED_MIN_LEN + 1):
+        left = [p for p in parts[:split] if p is not None]
+        right = [p for p in parts[split:] if p is not None]
+        if len(left) < TEMPLATED_MIN_LEN or len(right) < TEMPLATED_MIN_LEN:
+            continue
+        n = min(len(left), len(right))
+        ratio = _fractional_match_ratio(left[:n], right[:n])
+        ints_differ = any(
+            abs(kept_values[i] - kept_values[split + i]) > 1e-9
+            for i in range(min(split, len(values) - split))
+        )
+        if ratio >= 0.75 and ints_differ and _nontrivial_fractional_diversity(left) and _nontrivial_fractional_diversity(right):
             record = {
-                "series_a": f"{a['source']}:{a['label']}",
-                "series_b": f"{b['source']}:{b['label']}",
-                "n_a": int(va.size),
-                "n_b": int(vb.size),
+                "kind": "templated_decimal_sequence",
+                "match_ratio": round(ratio, 4),
+                "split_at": split,
+                "fractional_a": left[:n],
+                "fractional_b": right[:n],
+                "n_overlap": n,
             }
-            if va.size == vb.size and np.allclose(va, vb, atol=1e-9, rtol=0):
-                flags.append({**record, "kind": "identical_sequence"})
-                continue
-            if va.size == vb.size and _series_key(sorted(va.tolist())) == _series_key(sorted(vb.tolist())):
-                flags.append({**record, "kind": "reordered_identical_sequence"})
-                continue
-            if va.size == vb.size:
-                if np.mean(np.isclose(va, vb, atol=1e-6, rtol=1e-4)) >= 0.9 and not np.allclose(va, vb):
-                    flags.append({**record, "kind": "near_identical_sequence"})
+            if best is None or record["match_ratio"] > best["match_ratio"]:
+                best = record
+    return best
+
+
+def _series_id(column: dict[str, Any]) -> str:
+    return f"{column['source']}:{column['label']}"
+
+
+def _pair_record(a: dict[str, Any], b: dict[str, Any], va: np.ndarray, vb: np.ndarray) -> dict[str, Any]:
+    return {
+        "series_a": _series_id(a),
+        "series_b": _series_id(b),
+        "n_a": int(va.size),
+        "n_b": int(vb.size),
+    }
+
+
+def _same_extracted_run(a: dict[str, Any], b: dict[str, Any], va: np.ndarray, vb: np.ndarray) -> bool:
+    return (
+        a["label"] == b["label"]
+        and a["source"].split(":")[0] == b["source"].split(":")[0]
+        and va.size == vb.size
+        and np.allclose(va, vb)
+    )
+
+
+def _first_diff_signature(values: np.ndarray, k: int = 6) -> tuple[float, ...] | None:
+    if values.size < 4:
+        return None
+    diffs = np.diff(values)
+    take = min(k, diffs.size)
+    return tuple(round(float(x), 6) for x in diffs[:take])
+
+
+def _append_flag(flags: list[dict[str, Any]], seen: set[tuple[Any, ...]], flag: dict[str, Any]) -> None:
+    key = (
+        flag.get("kind"),
+        tuple(sorted([flag.get("series_a", ""), flag.get("series_b", "")])),
+        flag.get("difference"),
+        flag.get("split_at"),
+    )
+    if key in seen:
+        return
+    seen.add(key)
+    flags.append(flag)
+
+
+def compare_numeric_series(columns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    prepared: list[dict[str, Any]] = []
+    for column in columns:
+        values = np.asarray(column["values"], dtype=np.float64)
+        if values.size < 4:
+            continue
+        if np.allclose(values, values[0]):
+            continue
+        prepared.append({**column, "_values": values})
+
+    flags: list[dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
+    identical_buckets: dict[tuple[float, ...], list[int]] = {}
+    reordered_buckets: dict[tuple[float, ...], list[int]] = {}
+    diff_buckets: dict[tuple[float, ...], list[int]] = {}
+    frac_buckets: dict[tuple[str, ...], list[int]] = {}
+    frac_multi_buckets: dict[tuple[str, ...], list[int]] = {}
+    length_buckets: dict[int, list[int]] = {}
+
+    for idx, column in enumerate(prepared):
+        values = column["_values"]
+        identical_buckets.setdefault(_series_key(values.tolist()), []).append(idx)
+        reordered_buckets.setdefault(_series_key(sorted(values.tolist())), []).append(idx)
+        signature = _first_diff_signature(values)
+        if signature is not None:
+            diff_buckets.setdefault(signature, []).append(idx)
+        parts = fractional_parts(column)
+        if _nontrivial_fractional_diversity(parts):
+            frac_buckets.setdefault(tuple(parts), []).append(idx)
+            if len(set(parts)) >= TEMPLATED_MULTISET_MIN_DISTINCT:
+                frac_multi_buckets.setdefault(tuple(sorted(parts)), []).append(idx)
+        length_buckets.setdefault(int(values.size), []).append(idx)
+
+        split = _split_group_fractional_match(column)
+        if split:
+            _append_flag(
+                flags,
+                seen,
+                {
+                    "series_a": _series_id(column),
+                    "series_b": _series_id(column),
+                    "n_a": int(values.size),
+                    "n_b": int(values.size),
+                    **split,
+                },
+            )
+
+    def _consider_pair(i: int, j: int, *, expensive: bool) -> None:
+        if i == j:
+            return
+        if i > j:
+            i, j = j, i
+        a = prepared[i]
+        b = prepared[j]
+        va = a["_values"]
+        vb = b["_values"]
+        if _same_extracted_run(a, b, va, vb):
+            return
+        record = _pair_record(a, b, va, vb)
+
+        aligned = _best_alignment(va, vb, lambda x, y: 1.0 if np.allclose(x, y, atol=1e-9, rtol=0) else None)
+        if aligned is not None:
+            wa, wb, meta = aligned
+            axis_like = _label_looks_like_axis(a) and _label_looks_like_axis(b) and _is_monotonic(wa) and _is_monotonic(wb)
+            if not (_looks_like_gene_or_go_series(a) or _looks_like_gene_or_go_series(b) or axis_like):
+                _append_flag(flags, seen, {**record, "kind": "identical_sequence", **meta})
+            return
+
+        if va.size == vb.size and _series_key(sorted(va.tolist())) == _series_key(sorted(vb.tolist())):
+            _append_flag(flags, seen, {**record, "kind": "reordered_identical_sequence"})
+            return
+
+        def _near(x: np.ndarray, y: np.ndarray) -> float | None:
+            if np.mean(np.isclose(x, y, atol=1e-6, rtol=1e-4)) >= 0.9 and not np.allclose(x, y):
+                return float(np.mean(np.isclose(x, y, atol=1e-6, rtol=1e-4)))
+            return None
+
+        near = _best_alignment(va, vb, _near)
+        if near is not None:
+            _append_flag(flags, seen, {**record, "kind": "near_identical_sequence", **near[2]})
+            return
+
+        def _const_diff(x: np.ndarray, y: np.ndarray) -> float | None:
+            diff = x - y
+            if np.allclose(diff, diff[0], atol=1e-8, rtol=0) and not np.allclose(x, y):
+                return 1.0
+            return None
+
+        const = _best_alignment(va, vb, _const_diff)
+        if const is not None:
+            wa, wb, meta = const
+            difference = float((wa - wb)[0])
+            if not noise_constant_difference(a, b, wa, wb, difference):
+                _append_flag(
+                    flags,
+                    seen,
+                    {**record, "kind": "constant_difference", "difference": difference, **meta},
+                )
+            return
+
+        parts_a = fractional_parts(a)
+        parts_b = fractional_parts(b)
+        if _nontrivial_fractional_diversity(parts_a) and _nontrivial_fractional_diversity(parts_b):
+            n = min(len(parts_a), len(parts_b))
+            sequential = parts_a == parts_b or (
+                length_difference_allowed(len(parts_a), len(parts_b))
+                and (
+                    parts_a[:n] == parts_b[:n]
+                    or parts_a[-n:] == parts_b[-n:]
+                    or _fractional_match_ratio(parts_a[:n], parts_b[:n]) >= 0.85
+                )
+            )
+            distinct = len(set(parts_a) & set(parts_b))
+            multiset = (
+                len(set(parts_a)) >= TEMPLATED_MULTISET_MIN_DISTINCT
+                and tuple(sorted(parts_a)) == tuple(sorted(parts_b))
+            )
+            values_differ = not (
+                va.size == vb.size and np.allclose(va, vb, atol=1e-9, rtol=0)
+            )
+            if values_differ and (sequential or (multiset and distinct >= TEMPLATED_MULTISET_MIN_DISTINCT)):
+                _append_flag(
+                    flags,
+                    seen,
+                    {
+                        **record,
+                        "kind": "templated_decimal_sequence",
+                        "match_ratio": round(
+                            1.0 if parts_a == parts_b else _fractional_match_ratio(parts_a[:n], parts_b[:n]),
+                            4,
+                        ),
+                        "fractional_a": parts_a[:12],
+                        "fractional_b": parts_b[:12],
+                    },
+                )
+                return
+
+        if _looks_like_gene_or_go_series(a) or _looks_like_gene_or_go_series(b):
+            return
+        if not expensive or va.size != vb.size:
+            return
+        if np.all(np.abs(vb) > 1e-12):
+            ratio = va / vb
+            if np.allclose(ratio, ratio[0], atol=1e-6, rtol=0) and not np.allclose(va, vb):
+                if not (
+                    _is_small_integer_series(va)
+                    and _is_small_integer_series(vb)
+                    and abs(float(ratio[0]) - round(float(ratio[0]))) <= 1e-9
+                ):
+                    _append_flag(flags, seen, {**record, "kind": "constant_ratio", "ratio": float(ratio[0])})
+                return
+        if va.std() > 1e-12 and vb.std() > 1e-12:
+            slope, intercept, r_value, _p, _stderr = stats.linregress(va, vb)
+            if abs(r_value) >= 0.995 and abs(slope) > 1e-9:
+                predicted = slope * va + intercept
+                if np.allclose(predicted, vb, atol=1e-4, rtol=1e-3):
+                    _append_flag(
+                        flags,
+                        seen,
+                        {
+                            **record,
+                            "kind": "linear_relationship",
+                            "slope": float(slope),
+                            "intercept": float(intercept),
+                            "r": float(r_value),
+                        },
+                    )
+
+    compared: set[tuple[int, int]] = set()
+
+    def _queue_bucket(bucket: list[int], *, expensive: bool) -> None:
+        if len(bucket) < 2:
+            return
+        # Identical signatures can still explode if a workbook repeats one dummy series.
+        limit = bucket if len(bucket) <= 80 else bucket[:80]
+        for x in range(len(limit)):
+            for y in range(x + 1, len(limit)):
+                pair = (limit[x], limit[y]) if limit[x] < limit[y] else (limit[y], limit[x])
+                if pair in compared:
                     continue
-                diff = va - vb
-                if np.allclose(diff, diff[0], atol=1e-8, rtol=0) and not np.allclose(va, vb):
-                    flags.append({**record, "kind": "constant_difference", "difference": float(diff[0])})
+                compared.add(pair)
+                _consider_pair(pair[0], pair[1], expensive=expensive)
+
+    for bucket in identical_buckets.values():
+        _queue_bucket(bucket, expensive=False)
+    for bucket in reordered_buckets.values():
+        _queue_bucket(bucket, expensive=False)
+    for bucket in diff_buckets.values():
+        _queue_bucket(bucket, expensive=False)
+    for bucket in frac_buckets.values():
+        _queue_bucket(bucket, expensive=False)
+    for bucket in frac_multi_buckets.values():
+        _queue_bucket(bucket, expensive=False)
+
+    # Near-identical and remaining equal-length relationships stay inside length buckets.
+    exhaustive_ok = len(prepared) <= 350
+    for length, bucket in length_buckets.items():
+        if length < 4:
+            continue
+        if exhaustive_ok:
+            _queue_bucket(bucket, expensive=True)
+            continue
+        # Large runs: only compare neighbors that share a coarse prefix signature.
+        prefix_buckets: dict[tuple[float, ...], list[int]] = {}
+        for idx in bucket:
+            prefix = _series_key(prepared[idx]["_values"][:3].tolist(), decimals=3)
+            prefix_buckets.setdefault(prefix, []).append(idx)
+        for group in prefix_buckets.values():
+            _queue_bucket(group, expensive=True)
+
+    # Unequal-length identical / constant-difference candidates share a first-diff prefix.
+    short_diff_buckets: dict[tuple[float, ...], list[int]] = {}
+    for idx, column in enumerate(prepared):
+        signature = _first_diff_signature(column["_values"], k=4)
+        if signature is not None:
+            short_diff_buckets.setdefault(signature, []).append(idx)
+    for bucket in short_diff_buckets.values():
+        if len(bucket) < 2 or len(bucket) > 120:
+            continue
+        for x in range(len(bucket)):
+            for y in range(x + 1, len(bucket)):
+                i, j = bucket[x], bucket[y]
+                if prepared[i]["_values"].size == prepared[j]["_values"].size:
                     continue
-                if np.all(np.abs(vb) > 1e-12):
-                    ratio = va / vb
-                    if np.allclose(ratio, ratio[0], atol=1e-6, rtol=0) and not np.allclose(va, vb):
-                        flags.append({**record, "kind": "constant_ratio", "ratio": float(ratio[0])})
-                        continue
-                if va.std() > 1e-12 and vb.std() > 1e-12:
-                    slope, intercept, r_value, _p, _stderr = stats.linregress(va, vb)
-                    if abs(r_value) >= 0.995 and abs(slope) > 1e-9:
-                        predicted = slope * va + intercept
-                        if np.allclose(predicted, vb, atol=1e-4, rtol=1e-3):
-                            flags.append(
-                                {
-                                    **record,
-                                    "kind": "linear_relationship",
-                                    "slope": float(slope),
-                                    "intercept": float(intercept),
-                                    "r": float(r_value),
-                                }
-                            )
+                pair = (i, j) if i < j else (j, i)
+                if pair in compared:
+                    continue
+                compared.add(pair)
+                _consider_pair(pair[0], pair[1], expensive=False)
+
+    flags.sort(key=_flag_rank, reverse=True)
     return flags
+
+
+def _flag_rank(flag: dict[str, Any]) -> tuple[Any, ...]:
+    kind = flag.get("kind")
+    priority = {
+        "templated_decimal_sequence": 6,
+        "identical_sequence": 5,
+        "constant_difference": 5,
+        "near_identical_sequence": 4,
+        "reordered_identical_sequence": 3,
+        "constant_ratio": 2,
+        "linear_relationship": 1,
+    }.get(kind, 0)
+    difference = abs(float(flag.get("difference") or 0.0))
+    fractional_offset = 1 if kind == "constant_difference" and abs(difference - round(difference)) > 1e-9 else 0
+    return (priority, fractional_offset, float(flag.get("match_ratio") or 0.0), int(flag.get("overlap") or flag.get("n_a") or 0))
 
 
 def load_csv_columns(path: str | Path) -> list[dict[str, Any]]:
     path = Path(path)
     with path.open(newline="", encoding="utf-8") as handle:
         rows = list(csv.reader(handle))
-    return numeric_columns_from_table(rows, source=path.name)
+    columns = numeric_columns_from_table(rows, source=path.name)
+    # Also scan rows so horizontally laid-out groups remain comparable.
+    if rows:
+        width = max((len(row) for row in rows), default=0)
+        transposed = [[row[col] if col < len(row) else "" for row in rows] for col in range(width)]
+        columns.extend(_xlsx_vertical_runs(transposed, source=f"{path.name}:rows"))
+    return _dedupe_columns(columns)
 
 
-def load_xlsx_columns(path: str | Path) -> list[dict[str, Any]]:
+def _decimals_from_format(number_format: str | None) -> int | None:
+    if not number_format:
+        return None
+    fmt = number_format.split(";")[0]
+    if "." not in fmt:
+        return None
+    frac = []
+    for char in fmt.split(".", 1)[1]:
+        if char in {"0", "#"}:
+            frac.append(char)
+        elif frac:
+            break
+    return len(frac) if frac else None
+
+
+def _cell_token(value: Any, number_format: str | None = None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    if isinstance(value, float):
+        decimals = _decimals_from_format(number_format)
+        compact = f"{value:.12f}".rstrip("0").rstrip(".")
+        compact_decimals = len(compact.split(".", 1)[1]) if "." in compact else 0
+        if decimals is not None:
+            # Keep stored precision when the display format would hide digits such as .903.
+            if compact_decimals > decimals:
+                return compact if compact else "0"
+            return f"{value:.{decimals}f}"
+        return compact if compact else "0"
+    return str(value).strip()
+
+
+def _trim_sheet_rows(rows: list[list[str]]) -> list[list[str]]:
+    if not rows:
+        return []
+    last_row = -1
+    last_col = -1
+    for r_idx, row in enumerate(rows):
+        for c_idx, cell in enumerate(row):
+            if str(cell).strip():
+                last_row = r_idx
+                last_col = max(last_col, c_idx)
+    if last_row < 0:
+        return []
+    trimmed = []
+    for row in rows[: last_row + 1]:
+        trimmed.append([(row[c] if c < len(row) else "") for c in range(last_col + 1)])
+    return trimmed
+
+
+def _sheet_numeric_shape(rows: list[list[str]]) -> tuple[int, int]:
+    numeric_rows = 0
+    numeric_cols: set[int] = set()
+    for row in rows:
+        row_hits = 0
+        for c_idx, cell in enumerate(row):
+            token = str(cell).strip()
+            if token and re.fullmatch(NUM, token):
+                row_hits += 1
+                numeric_cols.add(c_idx)
+        if row_hits >= 1:
+            numeric_rows += 1
+    return numeric_rows, len(numeric_cols)
+
+
+def load_xlsx_columns(
+    path: str | Path,
+    *,
+    skipped_large_sheets: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     try:
         import openpyxl
     except ImportError as exc:  # pragma: no cover
@@ -331,19 +905,60 @@ def load_xlsx_columns(path: str | Path) -> list[dict[str, Any]]:
     path = Path(path)
     workbook = openpyxl.load_workbook(path, data_only=True, read_only=True)
     columns: list[dict[str, Any]] = []
+    skipped = skipped_large_sheets if skipped_large_sheets is not None else []
     try:
         for sheet in workbook.worksheets:
             rows: list[list[str]] = []
-            for row in sheet.iter_rows(values_only=True):
-                rows.append(["" if cell is None else str(cell).strip() for cell in row])
-            # Spreadsheet blocks are often laid out horizontally; scan both orientations.
-            # Prefer contiguous runs so unrelated spreadsheet blocks are not concatenated.
-            columns.extend(_xlsx_vertical_runs(rows, source=f"{path.name}:{sheet.title}"))
-            if rows:
-                width = max((len(row) for row in rows), default=0)
+            scanned_rows = 0
+            max_used_col = 0
+            aborted = False
+            numeric_row_count = 0
+            for row in sheet.iter_rows(max_col=MAX_SCAN_COLS):
+                scanned_rows += 1
+                if scanned_rows > MAX_SCAN_ROWS:
+                    aborted = True
+                    break
+                tokens: list[str] = []
+                used = 0
+                numeric_in_row = 0
+                for cell in row:
+                    token = _cell_token(getattr(cell, "value", None), getattr(cell, "number_format", None))
+                    tokens.append(token)
+                    if token:
+                        used = len(tokens)
+                        if re.fullmatch(NUM, token):
+                            numeric_in_row += 1
+                if used:
+                    max_used_col = max(max_used_col, used)
+                    rows.append(tokens[:used])
+                else:
+                    rows.append([])
+                if numeric_in_row:
+                    numeric_row_count += 1
+                if numeric_row_count > MAX_SHEET_NUMERIC_ROWS:
+                    aborted = True
+                    break
+            trimmed = _trim_sheet_rows(rows)
+            numeric_rows, numeric_cols = _sheet_numeric_shape(trimmed)
+            if aborted or numeric_rows > MAX_SHEET_NUMERIC_ROWS or numeric_cols > MAX_SHEET_NUMERIC_COLS:
+                skipped.append(
+                    {
+                        "file": path.name,
+                        "sheet": sheet.title,
+                        "reason": "large_or_sparse_matrix",
+                        "scanned_rows": scanned_rows,
+                        "numeric_rows": numeric_rows,
+                        "numeric_cols": numeric_cols,
+                        "max_used_col": max_used_col,
+                    }
+                )
+                continue
+            columns.extend(_xlsx_vertical_runs(trimmed, source=f"{path.name}:{sheet.title}"))
+            if trimmed:
+                width = max((len(row) for row in trimmed), default=0)
                 transposed = []
                 for col in range(width):
-                    transposed.append([row[col] if col < len(row) else "" for row in rows])
+                    transposed.append([row[col] if col < len(row) else "" for row in trimmed])
                 columns.extend(_xlsx_vertical_runs(transposed, source=f"{path.name}:{sheet.title}:rows"))
     finally:
         workbook.close()
@@ -400,17 +1015,116 @@ def _dedupe_columns(columns: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return unique
 
 
-def load_source_data(paths: Iterable[str | Path]) -> list[dict[str, Any]]:
+def _column_is_trivial_for_digits(column: dict[str, Any]) -> bool:
+    values = np.asarray(column.get("values") or [], dtype=np.float64)
+    tokens = [str(t) for t in (column.get("tokens") or [])]
+    label = f"{column.get('source', '')} {column.get('label', '')}".lower()
+    if values.size == 0:
+        return True
+    if _looks_like_gene_or_go_series(column):
+        return True
+    if any(tok in label for tok in ("time", "day", "week", "index", "rank", "id")):
+        if _is_small_integer_series(values) or _is_monotonic(values):
+            return True
+    if all("." not in token for token in tokens):
+        return True
+    unique = set(np.round(values, 6).tolist())
+    if unique <= {0.0, 1.0}:
+        return True
+    if _is_index_or_time_series(values, label):
+        return True
+    decimal_tokens = [token for token in tokens if "." in token]
+    return len(decimal_tokens) < 4
+
+
+def last_significant_decimal_digit(token: str) -> int | None:
+    cleaned = token.strip().lstrip("+-")
+    if "." not in cleaned:
+        return None
+    frac = cleaned.split(".", 1)[1].rstrip("0")
+    if not frac or not frac[-1].isdigit():
+        return None
+    return int(frac[-1])
+
+
+def trailing_digit_distribution(digits: list[int], *, min_n: int = TRAILING_DIGIT_MIN_N) -> dict[str, Any]:
+    if len(digits) < min_n:
+        return {"applicable": False, "n": len(digits), "reason": f"Need at least {min_n} trailing digits."}
+    counts = np.array([digits.count(d) for d in range(10)], dtype=np.float64)
+    expected = np.full(10, len(digits) / 10.0)
+    chi2, p = stats.chisquare(counts, expected)
+    proportions = (counts / len(digits)).tolist()
+    top_digit = int(np.argmax(counts))
+    top_count = int(counts[top_digit])
+    top_share = float(proportions[top_digit])
+    digit5_count = int(counts[5])
+    digit5_share = float(proportions[5])
+    flagged = bool(p < 0.01 or top_share >= 0.22 or digit5_share >= 0.20)
+    return {
+        "applicable": True,
+        "n": len(digits),
+        "counts": counts.astype(int).tolist(),
+        "proportions": [round(x, 4) for x in proportions],
+        "chi2": float(chi2),
+        "p": float(p),
+        "top_digit": top_digit,
+        "top_count": top_count,
+        "top_share": round(top_share, 4),
+        "digit5_count": digit5_count,
+        "digit5_share": round(digit5_share, 4),
+        "flagged": flagged,
+    }
+
+
+def source_trailing_digit_checks(columns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    groups: dict[str, list[int]] = {"overall": []}
+    # Prefer column scans; row scans duplicate the same spreadsheet cells.
+    preferred = [column for column in columns if not str(column.get("source") or "").endswith(":rows")]
+    pool = preferred or columns
+    for column in pool:
+        if _column_is_trivial_for_digits(column):
+            continue
+        source = str(column.get("source") or "")
+        workbook = source.split(":")[0]
+        sheet = source.split(":")[1] if ":" in source else ""
+        digits = []
+        for token in column.get("tokens") or []:
+            digit = last_significant_decimal_digit(str(token))
+            if digit is not None:
+                digits.append(digit)
+        if not digits:
+            continue
+        groups["overall"].extend(digits)
+        groups.setdefault(f"workbook:{workbook}", []).extend(digits)
+        if sheet:
+            groups.setdefault(f"sheet:{workbook}:{sheet}", []).extend(digits)
+    results = []
+    for name, digits in groups.items():
+        check = trailing_digit_distribution(digits)
+        check["scope"] = name
+        results.append(check)
+    return results
+
+
+def load_source_data(
+    paths: Iterable[str | Path],
+    *,
+    meta: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     columns: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
     for raw in paths:
         path = Path(raw)
         suffix = path.suffix.lower()
         if suffix == ".csv":
             columns.extend(load_csv_columns(path))
         elif suffix in {".xlsx", ".xlsm"}:
-            columns.extend(load_xlsx_columns(path))
+            columns.extend(load_xlsx_columns(path, skipped_large_sheets=skipped))
         else:
             raise ValueError(f"Unsupported source-data file: {path}")
+    if meta is not None:
+        meta["skipped_large_sheets"] = skipped
+        meta["source_series"] = len(columns)
     return columns
 
 

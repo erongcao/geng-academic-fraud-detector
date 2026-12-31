@@ -6,6 +6,7 @@ from numeric_checks import (
     compare_numeric_series,
     grimmer_consistent,
     load_source_data,
+    source_trailing_digit_checks,
     table1_checks,
 )
 from stats_checker import (
@@ -137,6 +138,168 @@ def test_table1_percent_and_count_consistency() -> None:
     assert "subgroup_count_mismatch" in kinds
     result = analyze_text(bad)
     assert any(f["type"] in {"percent_count_mismatch", "subgroup_count_mismatch"} for f in result["findings"])
+
+
+def _write_xlsx(path: Path, sheets: dict[str, list[list[object]]]) -> Path:
+    import openpyxl
+
+    workbook = openpyxl.Workbook()
+    first = True
+    for title, rows in sheets.items():
+        sheet = workbook.active if first else workbook.create_sheet(title)
+        if first:
+            sheet.title = title
+            first = False
+        for row in rows:
+            sheet.append(row)
+    workbook.save(path)
+    workbook.close()
+    return path
+
+
+def test_unequal_length_constant_difference(tmp_path: Path) -> None:
+    shorter = [0.45, 0.60, 0.90, 1.20, 0.90, 2.40, 2.60, 2.80]
+    longer = [0.15, 0.30, 0.60, 0.90, 0.60, 2.10, 2.30, 2.50, 0.9998]
+    path = _write_xlsx(
+        tmp_path / "unequal.xlsx",
+        {
+            "Fig4": [
+                ["group_a", "group_b"],
+                *[[shorter[i], longer[i]] for i in range(len(shorter))],
+                [None, longer[-1]],
+            ]
+        },
+    )
+    columns = load_source_data([path])
+    flags = compare_numeric_series(columns)
+    matches = [
+        flag
+        for flag in flags
+        if flag["kind"] == "constant_difference" and abs(abs(flag.get("difference", 0)) - 0.3) < 1e-9
+    ]
+    assert matches
+    assert any(flag.get("unequal_length") for flag in matches)
+    result = analyze_inputs(source_data=[path], out_dir=tmp_path / "stats")
+    assert any(f["type"] == "constant_difference" for f in result["findings"])
+
+
+def test_templated_decimal_sequence_across_groups(tmp_path: Path) -> None:
+    left = [0.29, 1.33, 3.14, 1.04, 2.34, 2.903, 2.30, 1.71]
+    right = [2.29, 2.33, 2.14, 2.04, 1.34, 0.903, 1.90, 2.71]
+    path = tmp_path / "templated.csv"
+    lines = ["left,right"] + [f"{a},{b}" for a, b in zip(left, right)]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    flags = compare_numeric_series(load_source_data([path]))
+    assert any(flag["kind"] == "templated_decimal_sequence" for flag in flags)
+    result = analyze_inputs(source_data=[path], out_dir=tmp_path / "stats")
+    assert any(f["type"] == "templated_decimal_sequence" for f in result["findings"])
+
+
+def test_rounded_half_decimals_do_not_trigger_templated_check(tmp_path: Path) -> None:
+    path = tmp_path / "rounded.csv"
+    path.write_text(
+        "a,b\n1.50,8.50\n2.00,9.00\n3.50,4.50\n4.00,5.00\n5.50,6.50\n6.00,7.00\n7.50,1.00\n",
+        encoding="utf-8",
+    )
+    flags = compare_numeric_series(load_source_data([path]))
+    assert not any(flag["kind"] == "templated_decimal_sequence" for flag in flags)
+
+
+def test_source_data_trailing_digit_five_anomaly(tmp_path: Path) -> None:
+    rows = [["measurement"]]
+    values = []
+    for i in range(40):
+        values.append(1.15 + 0.1 * (i % 3))
+    for value in values:
+        rows.append([f"{value:.2f}"])
+    path = tmp_path / "digits.csv"
+    path.write_text("\n".join(f"{row[0]}" for row in rows) + "\n", encoding="utf-8")
+    columns = load_source_data([path])
+    checks = source_trailing_digit_checks(columns)
+    flagged = [check for check in checks if check.get("flagged")]
+    assert flagged
+    assert any(check["digit5_count"] >= 30 for check in flagged)
+    result = analyze_inputs(source_data=[path], out_dir=tmp_path / "stats")
+    digit_flags = [f for f in result["findings"] if f["type"] == "trailing_digit_anomaly"]
+    assert digit_flags
+    evidence = digit_flags[0]["evidence"]
+    assert evidence["digit5_count"] >= 30
+    assert evidence["n"] >= 30
+
+
+def test_large_sparse_sheet_is_skipped_and_indexing_stays_fast(tmp_path: Path) -> None:
+    import time
+
+    huge_rows = [["id", "value"]] + [[f"g{i}", float(i)] for i in range(2105)]
+    sparse_header = [f"c{i}" for i in range(120)]
+    sparse_rows = [sparse_header] + [[float(r + c) for c in range(120)] for r in range(8)]
+    path = _write_xlsx(
+        tmp_path / "large.xlsx",
+        {
+            "omics": huge_rows,
+            "wide": sparse_rows,
+            "ok": [["a", "b"], [1.2, 1.5], [1.3, 1.6], [1.4, 1.7], [1.8, 2.1], [1.9, 2.2]],
+        },
+    )
+    meta: dict = {}
+    t0 = time.perf_counter()
+    columns = load_source_data([path], meta=meta)
+    flags = compare_numeric_series(columns)
+    elapsed = time.perf_counter() - t0
+    skipped = {(item["sheet"], item["reason"]) for item in meta["skipped_large_sheets"]}
+    assert ("omics", "large_or_sparse_matrix") in skipped
+    assert ("wide", "large_or_sparse_matrix") in skipped
+    assert any(col["source"].endswith(":ok") or ":ok:" in col["source"] or col["source"].endswith("ok") for col in columns)
+    assert elapsed < 5.0
+    # Indexed comparison of many independent series should stay well below quadratic blow-up.
+    many = []
+    for i in range(400):
+        many.append(
+            {
+                "source": "synth",
+                "label": f"s{i}",
+                "values": [float(i), float(i) + 0.17, float(i) + 0.31, float(i) + 0.48, float(i) + 0.62],
+                "tokens": [f"{i:.2f}", f"{i + 0.17:.2f}", f"{i + 0.31:.2f}", f"{i + 0.48:.2f}", f"{i + 0.62:.2f}"],
+            }
+        )
+    t1 = time.perf_counter()
+    compare_numeric_series(many)
+    assert time.perf_counter() - t1 < 3.0
+    assert isinstance(flags, list)
+
+
+def test_integer_step_and_go_columns_are_filtered(tmp_path: Path) -> None:
+    path = tmp_path / "noise.csv"
+    path.write_text(
+        "day,tumor_a,tumor_b,go_rank_a,go_rank_b,meas_a,meas_b\n"
+        "1,7,14,1,3,0.45,0.15\n"
+        "2,8,15,2,4,0.60,0.30\n"
+        "3,9,16,3,5,0.90,0.60\n"
+        "4,10,17,4,6,1.20,0.90\n"
+        "5,11,18,5,7,1.50,1.20\n"
+        "6,12,19,6,8,1.80,1.50\n",
+        encoding="utf-8",
+    )
+    flags = compare_numeric_series(load_source_data([path]))
+    noisy = [
+        flag
+        for flag in flags
+        if flag["kind"] == "constant_difference"
+        and (
+            "day" in flag["series_a"]
+            or "day" in flag["series_b"]
+            or "tumor_" in flag["series_a"]
+            or "go_rank" in flag["series_a"]
+        )
+    ]
+    assert noisy == []
+    kept = [
+        flag
+        for flag in flags
+        if flag["kind"] == "constant_difference" and abs(abs(flag.get("difference", 0)) - 0.3) < 1e-9
+    ]
+    assert kept
+    assert flags[0]["kind"] in {"constant_difference", "identical_sequence", "templated_decimal_sequence"}
 
 
 def test_markdown_table_identical_columns() -> None:

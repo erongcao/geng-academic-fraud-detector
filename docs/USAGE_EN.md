@@ -39,6 +39,7 @@ Every finding carries `screening_flag: true`. A flag means “worth a human look
 - `local_feature_overlap`: local keypoints plus RANSAC geometry support a partial field-of-view overlap. The overlapping field is warped into alignment and must still look similar. Comparison sheets box the inlier region.
 - `flipped_partial_overlap`: the same local-feature check matches after a horizontal or vertical flip.
 - Same-structure panels from different fluorescence channels are not treated as reuse.
+- Near-blank blot strips with very low contrast or a mostly uniform white/gray background are excluded from reuse comparisons.
 - Open the side-by-side sheets in `comparisons/` and the aligned difference images in `overlays/`. Identical overlap pixels are black; pixels outside the aligned overlap are gray. Red boxes and blue points mark the matched inlier region.
 - A same-figure pair is down-ranked only when one panel is much smaller and the aligned difference is nearly empty, which can indicate a zoomed inset.
 
@@ -56,11 +57,13 @@ Every finding carries `screening_flag: true`. A flag means “worth a human look
 - `grimmer_inconsistency`: under an integer-scale and sample-SD assumption, the reported mean and SD are incompatible with n.
 - `p_value_mismatch`: the p-value recomputed from t/F/χ²/r disagrees with the paper, or the significance decision flips.
 - `welch_marker_mismatch`: a Welch p-value recomputed from mean ± SD (n) disagrees with a nearby significance marker.
-- `identical_sequence` / `reordered_identical_sequence` / `near_identical_sequence`: source-data or table series repeat, including the same values in a different order.
-- `constant_difference` / `constant_ratio` / `linear_relationship`: two numeric series differ by a constant, a constant ratio, or an approximate line `y ≈ a*x + b`.
+- `identical_sequence` / `reordered_identical_sequence` / `near_identical_sequence`: source-data or table series repeat, including the same values in a different order. Series whose lengths differ by at most about 15% (and at least 3) are aligned by prefix, suffix, or sliding window.
+- `constant_difference` / `constant_ratio` / `linear_relationship`: two numeric series differ by a constant, a constant ratio, or an approximate line `y ≈ a*x + b`. Fractional measurement offsets such as `+0.3` or `-0.15` rank first; time/day, monotonic index, and integer-step columns are filtered.
+- `templated_decimal_sequence`: groups differ in their integer parts but reuse the same fractional/decimal endings. Rounded `.00` / `.50` data do not trigger this check.
 - `sd_fixed_percent_of_mean`: reported SDs stay near a fixed percentage of the corresponding means.
 - `percent_count_mismatch` / `subgroup_count_mismatch`: Table 1 style `n (%)` values disagree with counts, or subgroup counts do not add up to the reported total n.
-- `trailing_digit_anomaly`: trailing digits depart from a uniform distribution.
+- `trailing_digit_anomaly`: trailing digits depart from a uniform distribution. `--source-data` feeds decimal measurements from `.xlsx` / `.csv` into this check and reports exact digit counts and proportions.
+- Sheets with more than about 2,000 numeric rows or 100 numeric columns are skipped and recorded in `skipped_large_sheets`.
 - `identical_sds`: many SDs are exactly the same.
 - `p_value_clustering`: many p-values fall in 0.04–0.05.
 - Markdown and HTML tables are parsed when present.

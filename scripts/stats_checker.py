@@ -32,6 +32,7 @@ from numeric_checks import (
     grimmer_consistent,
     load_source_data,
     numeric_columns_from_table,
+    source_trailing_digit_checks,
     parse_html_tables,
     parse_markdown_tables,
     table1_checks,
@@ -782,7 +783,8 @@ def analyze_inputs(
         chunks.append(json.dumps(payload, ensure_ascii=False))
     combined = "\n".join(chunks)
     result = analyze_text(combined, table=table, extra_tokens=extra_tokens or None)
-    source_columns = load_source_data(source_data) if source_data else []
+    source_meta: dict[str, Any] = {}
+    source_columns = load_source_data(source_data, meta=source_meta) if source_data else []
     source_flags = compare_numeric_series(source_columns) if source_columns else []
     unique_flags = []
     seen_pairs: set[tuple[str, str, str]] = set()
@@ -793,29 +795,64 @@ def analyze_inputs(
     for flag in source_flags:
         key_a = value_lookup.get(flag["series_a"], ())
         key_b = value_lookup.get(flag["series_b"], ())
-        pair_key = (flag["kind"], str(sorted([key_a, key_b])))
+        pair_key = (flag["kind"], str(sorted([key_a, key_b])), str(flag.get("split_at")))
         if pair_key in seen_pairs:
             continue
         seen_pairs.add(pair_key)
         unique_flags.append(flag)
     source_flags = unique_flags
     for idx, flag in enumerate(source_flags, start=1):
+        kind = flag["kind"]
+        high = kind in {
+            "identical_sequence",
+            "templated_decimal_sequence",
+            "constant_difference",
+        } or "identical" in kind
+        extra = ""
+        if kind == "constant_difference" and flag.get("difference") is not None:
+            extra = f" (difference {flag['difference']})"
+        if kind == "templated_decimal_sequence":
+            extra = f" (fractional match ratio {flag.get('match_ratio')})"
         result["findings"].append(
             finding(
                 finding_id=f"source-{idx}",
                 dimension=2,
-                finding_type=flag["kind"],
-                severity="high" if "identical" in flag["kind"] else "medium",
+                finding_type=kind,
+                severity="high" if high else "medium",
                 summary=(
                     f"Source-data series {flag['series_a']} and {flag['series_b']} "
-                    f"show a {flag['kind'].replace('_', ' ')}."
+                    f"show a {kind.replace('_', ' ')}{extra}."
                 ),
                 evidence=flag,
             )
         )
+    digit_checks = source_trailing_digit_checks(source_columns) if source_columns else []
+    for idx, check in enumerate(digit_checks, start=1):
+        if not check.get("flagged"):
+            continue
+        result["findings"].append(
+            finding(
+                finding_id=f"source-digits-{idx}",
+                dimension=2,
+                finding_type="trailing_digit_anomaly",
+                severity="medium",
+                summary=(
+                    f"Source-data trailing digits in {check['scope']} deviate from uniformity "
+                    f"(n={check['n']}, digit {check['top_digit']} count {check['top_count']} "
+                    f"share {check['top_share']}; digit 5 count {check['digit5_count']} "
+                    f"share {check['digit5_share']}; chi-square p={check['p']:.4g})."
+                ),
+                evidence=check,
+            )
+        )
+    skipped = source_meta.get("skipped_large_sheets") or []
     result["metrics"]["source_series"] = len(source_columns)
     result["metrics"]["source_flags"] = len(source_flags)
+    result["metrics"]["skipped_large_sheets"] = len(skipped)
+    result["metrics"]["source_trailing_digit_flags"] = sum(1 for check in digit_checks if check.get("flagged"))
     result["source_data_flags"] = source_flags
+    result["source_trailing_digits"] = digit_checks
+    result["skipped_large_sheets"] = skipped
     result["input"] = {
         "pdf": str(pdf) if pdf else None,
         "text_file": str(text_file) if text_file else None,
