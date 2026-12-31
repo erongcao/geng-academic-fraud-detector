@@ -92,7 +92,7 @@ python3 scripts/lit_checker.py --pdf /path/to/paper.pdf --out-dir /path/to/out/l
 
 ### 第一式：图片复用
 
-脚本：`image_forensics.py` 提取 PDF 内嵌图像（必要时渲染页面），按浅色或深色 gutter 拆分显微网格，并去掉浅色标题边。用 pHash/dHash 比较 0°/90°/180°/270° 及水平/垂直翻转，并用 SSIM、归一化互相关。安装 OpenCV 后，还会对连续色调显微图/印迹做局部特征匹配（优先 SIFT，其次 AKAZE/ORB），经 Lowe ratio 与 RANSAC 单应/仿射验证，再用重叠区对齐后的 SSIM 复核；并对照水平、垂直翻转副本，以发现部分视野重叠和翻转面板。不同荧光通道的同结构图像不会记为复用。对比图用红框和蓝点标出 RANSAC 内点区域，供人工复核。
+脚本：`image_forensics.py` 提取 PDF 内嵌图像（必要时渲染页面），按浅色或深色 gutter 拆分显微网格，并去掉浅色标题边。同一页上内容哈希相同或近乎相同的重复提取会先去重，且不会把整图与其自身子面板互相比对。统计图（Kaplan–Meier、柱状/箱线/小提琴/散点/UMAP 等）不进入显微复用和 ELA 警报。近重复仍可用 pHash/dHash、SSIM 与互相关发现。安装 OpenCV 后，会对全部显微/照片/印迹子图建立 RootSIFT 描述子索引（SIFT 不可用时回退 AKAZE/ORB），在图内和图间检索部分裁剪、平移、缩放与翻转重叠，从而绕过整图 pHash 预过滤；候选用 Lowe ratio 0.75、RANSAC 仿射/单应、内点空间分散/非共线检查，以及对齐像素差分图复核。不同荧光通道或单通道对 Merge 的同视野拆分不会记为复用。对比图用红框和蓝点标出 RANSAC 内点区域，供人工复核。
 
 人工复核要点：
 
@@ -178,7 +178,7 @@ python3 scripts/lit_checker.py --pdf /path/to/paper.pdf --out-dir /path/to/out/l
 - 脚本输出目录：
 
 ## 综合筛查等级
-- 未发现明显自动信号 / 轻度信号 / 建议人工复核 / 多项独立信号，建议正式复核
+- clean / low / review / review_strongly（未发现明显信号 / 轻度提示 / 建议人工复核 / 多项独立高置信信号）
 
 ## 耿同学六式
 ### 第一式 图片复用

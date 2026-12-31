@@ -34,7 +34,7 @@ except ImportError:  # pragma: no cover
     PdfReader = None
 
 
-DOI_RE = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Z0-9]+\b", re.IGNORECASE)
+DOI_RE = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Z0-9]+(?:[)\].,;]+)?", re.IGNORECASE)
 FIGURE_DOI_RE = re.compile(r"\.(?:g|t|s|fig|table)\d+$", re.IGNORECASE)
 # PDF extractors often glue the article DOI to the next heading, e.g.
 # 10.1038/s41467-024-53104-9.Correspondence
@@ -75,7 +75,7 @@ TITLE_SKIP = {
 }
 PMID_RE = re.compile(r"\bPMID[:\s]*(\d{5,9})\b", re.IGNORECASE)
 YEAR_RE = re.compile(r"\b(19|20)\d{2}\b")
-USER_AGENT = "geng-academic-fraud-detector/1.0.1 (academic integrity screening; mailto:research@example.invalid)"
+USER_AGENT = "geng-academic-fraud-detector/1.1.0 (academic integrity screening; mailto:research@example.invalid)"
 DEFAULT_TIMEOUT = 12
 
 
@@ -92,16 +92,66 @@ def extract_pdf_text(pdf_path: str | Path) -> str:
     raise RuntimeError("Neither pymupdf nor pypdf is available for PDF text extraction.")
 
 
+def _paren_balance(token: str) -> int:
+    return token.count("(") - token.count(")")
+
+
+def _bracket_balance(token: str) -> int:
+    return token.count("[") - token.count("]")
+
+
+def strip_unbalanced_doi_tail(doi: str) -> str:
+    """Drop glued trailing punctuation while keeping Elsevier internal parentheses."""
+    token = (doi or "").strip()
+    while token:
+        last = token[-1]
+        if last in ".,;:":
+            token = token[:-1]
+            continue
+        if last == ")" and _paren_balance(token) < 0:
+            token = token[:-1]
+            continue
+        if last == "]" and _bracket_balance(token) < 0:
+            token = token[:-1]
+            continue
+        break
+    return token
+
+
+def strip_glued_reference_digits(doi: str) -> str:
+    """Trim reference numbers glued onto well-known DOI stems when detectable."""
+    token = doi or ""
+    zenodo = re.fullmatch(r"(10\.5281/zenodo\.\d{7})(\d{1,3})", token, flags=re.IGNORECASE)
+    if zenodo:
+        return zenodo.group(1)
+    nature = re.fullmatch(
+        r"(10\.1038/(?:s[0-9]{5}|nature)[-a-z0-9]*\d)(\d{1,2})",
+        token,
+        flags=re.IGNORECASE,
+    )
+    # Nature article DOIs already end with a digit run; only strip when a short ref index is obvious.
+    glued = re.fullmatch(
+        r"(10\.1038/[^\s]+?\d)(?:[\.])(\d{1,2})$",
+        token,
+        flags=re.IGNORECASE,
+    )
+    if glued:
+        return glued.group(1)
+    return token
+
+
 def normalize_doi(doi: str) -> str:
     doi = doi.strip()
     doi = re.sub(r"^https?://(dx\.)?doi\.org/", "", doi, flags=re.IGNORECASE)
-    doi = doi.rstrip(" .;,")
-    return clean_glued_doi(doi)
+    doi = strip_unbalanced_doi_tail(doi)
+    doi = clean_glued_doi(doi)
+    doi = strip_unbalanced_doi_tail(doi)
+    return strip_glued_reference_digits(doi)
 
 
 def clean_glued_doi(doi: str) -> str:
     """Strip trailing prose glued onto a DOI by PDF text extraction."""
-    token = (doi or "").strip().rstrip(" .;,")
+    token = strip_unbalanced_doi_tail(doi or "")
     if not token:
         return token
     # Iteratively peel punctuation + Capitalized English labels.
