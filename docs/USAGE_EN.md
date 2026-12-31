@@ -63,7 +63,7 @@ Every finding carries `screening_flag: true`. A flag means “worth a human look
 - `sd_fixed_percent_of_mean`: reported SDs stay near a fixed percentage of the corresponding means.
 - `percent_count_mismatch` / `subgroup_count_mismatch`: Table 1 style `n (%)` values disagree with counts, or subgroup counts do not add up to the reported total n.
 - `trailing_digit_anomaly`: trailing digits depart from a uniform distribution. `--source-data` feeds decimal measurements from `.xlsx` / `.csv` into this check and reports exact digit counts and proportions.
-- Sheets with more than about 2,000 numeric rows or 100 numeric columns are skipped and recorded in `skipped_large_sheets`.
+- Numeric columns longer than 2,000 rows are not skipped. They go through an O(N) whole-column screen for exact copies, constant differences, constant ratios, templated decimals, and trailing digits. Those sheets are listed in `large_sheets_tiered_screened`. Only extreme sheets above about 500,000 rows or 500 numeric columns are skipped and recorded in `skipped_large_sheets`.
 - `identical_sds`: many SDs are exactly the same.
 - `p_value_clustering`: many p-values fall in 0.04–0.05.
 - Markdown and HTML tables are parsed when present.

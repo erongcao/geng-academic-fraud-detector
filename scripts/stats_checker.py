@@ -846,13 +846,16 @@ def analyze_inputs(
             )
         )
     skipped = source_meta.get("skipped_large_sheets") or []
+    tiered = source_meta.get("large_sheets_tiered_screened") or []
     result["metrics"]["source_series"] = len(source_columns)
     result["metrics"]["source_flags"] = len(source_flags)
     result["metrics"]["skipped_large_sheets"] = len(skipped)
+    result["metrics"]["large_sheets_tiered_screened"] = len(tiered)
     result["metrics"]["source_trailing_digit_flags"] = sum(1 for check in digit_checks if check.get("flagged"))
     result["source_data_flags"] = source_flags
     result["source_trailing_digits"] = digit_checks
     result["skipped_large_sheets"] = skipped
+    result["large_sheets_tiered_screened"] = tiered
     result["input"] = {
         "pdf": str(pdf) if pdf else None,
         "text_file": str(text_file) if text_file else None,

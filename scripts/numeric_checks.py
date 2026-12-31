@@ -6,6 +6,7 @@ Flags are screening signals for human review, not proof of fabrication.
 from __future__ import annotations
 
 import csv
+import hashlib
 import math
 import re
 from collections import Counter
@@ -17,6 +18,7 @@ import numpy as np
 from scipy import stats
 
 NUM = r"[-+]?(?:\d+\.\d+|\.\d+|\d+)"
+NUM_TOKEN = r"[-+]?(?:\d+\.\d+|\.\d+|\d+)(?:[eE][-+]?\d+)?"
 N_PERCENT_RE = re.compile(
     rf"(?P<count>\d+)\s*[\(（]\s*(?P<pct>{NUM})\s*%?\s*[\)）]"
 )
@@ -250,10 +252,9 @@ def numeric_columns_from_table(table: list[list[str]], *, source: str) -> list[d
     return columns
 
 
-MAX_SHEET_NUMERIC_ROWS = 2000
-MAX_SHEET_NUMERIC_COLS = 100
-MAX_SCAN_ROWS = 8000
-MAX_SCAN_COLS = 256
+LONG_SERIES_MIN_ROWS = 2000
+EXTREME_SHEET_ROWS = 500_000
+EXTREME_SHEET_NUMERIC_COLS = 500
 LENGTH_ALIGN_ABS = 3
 LENGTH_ALIGN_FRAC = 0.15
 MIN_OVERLAP_RATIO = 0.85
@@ -562,9 +563,121 @@ def _append_flag(flags: list[dict[str, Any]], seen: set[tuple[Any, ...]], flag: 
     flags.append(flag)
 
 
-def compare_numeric_series(columns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _series_digest(values: np.ndarray, decimals: int = 6) -> str:
+    rounded = np.round(np.asarray(values, dtype=np.float64), decimals)
+    return hashlib.sha1(rounded.tobytes()).hexdigest()
+
+
+def _long_column_degenerate(column: dict[str, Any], values: np.ndarray) -> bool:
+    if values.size < 4:
+        return True
+    if np.allclose(values, values[0]) or np.allclose(values, 0.0):
+        return True
+    label = f"{column.get('source', '')} {column.get('label', '')}".lower()
+    coord_tokens = ("start", "end", "chr", "width", "position", "coord", "index", "rank")
+    if any(tok in label for tok in coord_tokens) and _is_monotonic(values):
+        return True
+    if _is_monotonic(values) and np.allclose(values, np.round(values)) and float(np.nanmax(np.abs(values))) > 400:
+        return True
+    if _is_index_or_time_series(values, label):
+        return True
+    return False
+
+
+def compare_long_numeric_series(columns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """O(N) whole-column screening for series longer than 2,000 rows."""
     prepared: list[dict[str, Any]] = []
     for column in columns:
+        values = np.asarray(column["values"], dtype=np.float64)
+        if _long_column_degenerate(column, values):
+            continue
+        prepared.append({**column, "_values": values})
+
+    flags: list[dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
+    identical_buckets: dict[str, list[int]] = {}
+    diff_buckets: dict[str, list[int]] = {}
+    ratio_buckets: dict[str, list[int]] = {}
+    frac_buckets: dict[str, list[int]] = {}
+
+    for idx, column in enumerate(prepared):
+        values = column["_values"]
+        identical_buckets.setdefault(_series_digest(values), []).append(idx)
+        if values.size >= 2:
+            diffs = np.diff(values)
+            diff_buckets.setdefault(_series_digest(diffs), []).append(idx)
+        positive = np.all(values > 1e-12)
+        if positive:
+            scaled = values / values[0]
+            ratio_buckets.setdefault(_series_digest(scaled), []).append(idx)
+        parts = fractional_parts(column)
+        if _nontrivial_fractional_diversity(parts) and len(parts) >= TEMPLATED_MIN_LEN:
+            frac_buckets.setdefault(hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest(), []).append(idx)
+
+    def _emit_pairs(bucket: list[int], kind: str) -> None:
+        if len(bucket) < 2:
+            return
+        for i in range(len(bucket)):
+            for j in range(i + 1, len(bucket)):
+                a = prepared[bucket[i]]
+                b = prepared[bucket[j]]
+                va = a["_values"]
+                vb = b["_values"]
+                if va.size != vb.size:
+                    continue
+                if _same_extracted_run(a, b, va, vb):
+                    continue
+                record = {**_pair_record(a, b, va, vb), "tier": "long_column", "overlap": int(va.size)}
+                if kind == "identical_sequence":
+                    if np.allclose(va, vb, atol=1e-9, rtol=0):
+                        if not (_looks_like_gene_or_go_series(a) and _looks_like_gene_or_go_series(b) and _is_monotonic(va)):
+                            _append_flag(flags, seen, {**record, "kind": "identical_sequence"})
+                elif kind == "constant_difference":
+                    delta = va - vb
+                    if np.allclose(delta, delta[0], atol=1e-8, rtol=0) and not np.allclose(va, vb):
+                        difference = float(delta[0])
+                        if not noise_constant_difference(a, b, va, vb, difference):
+                            _append_flag(flags, seen, {**record, "kind": "constant_difference", "difference": difference})
+                elif kind == "constant_ratio":
+                    if np.all(np.abs(vb) > 1e-12):
+                        ratio = va / vb
+                        if np.allclose(ratio, ratio[0], atol=1e-6, rtol=0) and not np.allclose(va, vb):
+                            _append_flag(flags, seen, {**record, "kind": "constant_ratio", "ratio": float(ratio[0])})
+                elif kind == "templated_decimal_sequence":
+                    parts_a = fractional_parts(a)
+                    parts_b = fractional_parts(b)
+                    if parts_a == parts_b and not np.allclose(va, vb, atol=1e-9, rtol=0):
+                        _append_flag(
+                            flags,
+                            seen,
+                            {
+                                **record,
+                                "kind": "templated_decimal_sequence",
+                                "match_ratio": 1.0,
+                                "fractional_a": parts_a[:12],
+                                "fractional_b": parts_b[:12],
+                            },
+                        )
+
+    for bucket in identical_buckets.values():
+        _emit_pairs(bucket, "identical_sequence")
+    for bucket in diff_buckets.values():
+        _emit_pairs(bucket, "constant_difference")
+    for bucket in ratio_buckets.values():
+        _emit_pairs(bucket, "constant_ratio")
+    for bucket in frac_buckets.values():
+        _emit_pairs(bucket, "templated_decimal_sequence")
+    flags.sort(key=_flag_rank, reverse=True)
+    return flags
+
+
+def compare_numeric_series(columns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    short_columns = [column for column in columns if len(column.get("values") or []) <= LONG_SERIES_MIN_ROWS]
+    long_columns = [column for column in columns if len(column.get("values") or []) > LONG_SERIES_MIN_ROWS]
+    long_flags = compare_long_numeric_series(long_columns) if long_columns else []
+
+    prepared: list[dict[str, Any]] = []
+    for column in short_columns:
         values = np.asarray(column["values"], dtype=np.float64)
         if values.size < 4:
             continue
@@ -572,7 +685,7 @@ def compare_numeric_series(columns: list[dict[str, Any]]) -> list[dict[str, Any]
             continue
         prepared.append({**column, "_values": values})
 
-    flags: list[dict[str, Any]] = []
+    flags: list[dict[str, Any]] = list(long_flags)
     seen: set[tuple[Any, ...]] = set()
     identical_buckets: dict[tuple[float, ...], list[int]] = {}
     reordered_buckets: dict[tuple[float, ...], list[int]] = {}
@@ -849,6 +962,8 @@ def _cell_token(value: Any, number_format: str | None = None) -> str:
         return str(value)
     if isinstance(value, float):
         decimals = _decimals_from_format(number_format)
+        if value != 0.0 and (abs(value) < 1e-6 or abs(value) >= 1e12):
+            return f"{value:.12g}"
         compact = f"{value:.12f}".rstrip("0").rstrip(".")
         compact_decimals = len(compact.split(".", 1)[1]) if "." in compact else 0
         if decimals is not None:
@@ -885,7 +1000,7 @@ def _sheet_numeric_shape(rows: list[list[str]]) -> tuple[int, int]:
         row_hits = 0
         for c_idx, cell in enumerate(row):
             token = str(cell).strip()
-            if token and re.fullmatch(NUM, token):
+            if token and re.fullmatch(NUM_TOKEN, token):
                 row_hits += 1
                 numeric_cols.add(c_idx)
         if row_hits >= 1:
@@ -893,76 +1008,156 @@ def _sheet_numeric_shape(rows: list[list[str]]) -> tuple[int, int]:
     return numeric_rows, len(numeric_cols)
 
 
+def _normalize_sheet_token(token: str) -> str:
+    text = str(token).strip()
+    if not text:
+        return ""
+    if re.fullmatch(NUM_TOKEN, text):
+        try:
+            return _cell_token(float(text))
+        except ValueError:
+            return text
+    return text
+
+
+def _rows_from_openpyxl(path: Path) -> list[tuple[str, list[list[str]]]]:
+    import openpyxl
+
+    workbook = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    sheets: list[tuple[str, list[list[str]]]] = []
+    try:
+        for sheet in workbook.worksheets:
+            rows: list[list[str]] = []
+            for row in sheet.iter_rows():
+                tokens = [
+                    _cell_token(getattr(cell, "value", None), getattr(cell, "number_format", None))
+                    for cell in row
+                ]
+                used = 0
+                for idx, token in enumerate(tokens, start=1):
+                    if token:
+                        used = idx
+                rows.append(tokens[:used] if used else [])
+            sheets.append((sheet.title, _trim_sheet_rows(rows)))
+    finally:
+        workbook.close()
+    return sheets
+
+
+def _rows_from_calamine(path: Path) -> list[tuple[str, list[list[str]]]] | None:
+    try:
+        from python_calamine import CalamineWorkbook
+    except ImportError:
+        return None
+    workbook = CalamineWorkbook.from_path(str(path))
+    sheets: list[tuple[str, list[list[str]]]] = []
+    for name in workbook.sheet_names:
+        raw_rows = workbook.get_sheet_by_name(name).to_python()
+        rows = [[_normalize_sheet_token(cell) for cell in row] for row in raw_rows]
+        sheets.append((name, _trim_sheet_rows(rows)))
+    return sheets
+
+
+def _load_xlsx_sheet_rows(path: Path) -> list[tuple[str, list[list[str]]]]:
+    try:
+        import sys
+
+        script_dir = str(Path(__file__).resolve().parent)
+        if script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        from xlsx_fast import read_xlsx_sheets, sheet_to_rows
+
+        sheets = []
+        for sheet in read_xlsx_sheets(path):
+            rows = [[_normalize_sheet_token(cell) for cell in row] for row in sheet_to_rows(sheet)]
+            sheets.append((sheet["name"], _trim_sheet_rows(rows)))
+        if sheets:
+            return sheets
+    except Exception:
+        pass
+    calamine_sheets = _rows_from_calamine(path)
+    if calamine_sheets is not None:
+        return calamine_sheets
+    try:
+        return _rows_from_openpyxl(path)
+    except ImportError as exc:  # pragma: no cover
+        raise RuntimeError("openpyxl is required to read .xlsx source data") from exc
+
+
 def load_xlsx_columns(
     path: str | Path,
     *,
     skipped_large_sheets: list[dict[str, Any]] | None = None,
+    large_sheets_tiered_screened: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    try:
-        import openpyxl
-    except ImportError as exc:  # pragma: no cover
-        raise RuntimeError("openpyxl is required to read .xlsx source data") from exc
     path = Path(path)
-    workbook = openpyxl.load_workbook(path, data_only=True, read_only=True)
     columns: list[dict[str, Any]] = []
     skipped = skipped_large_sheets if skipped_large_sheets is not None else []
-    try:
-        for sheet in workbook.worksheets:
-            rows: list[list[str]] = []
-            scanned_rows = 0
-            max_used_col = 0
-            aborted = False
-            numeric_row_count = 0
-            for row in sheet.iter_rows(max_col=MAX_SCAN_COLS):
-                scanned_rows += 1
-                if scanned_rows > MAX_SCAN_ROWS:
-                    aborted = True
-                    break
-                tokens: list[str] = []
-                used = 0
-                numeric_in_row = 0
-                for cell in row:
-                    token = _cell_token(getattr(cell, "value", None), getattr(cell, "number_format", None))
-                    tokens.append(token)
-                    if token:
-                        used = len(tokens)
-                        if re.fullmatch(NUM, token):
-                            numeric_in_row += 1
-                if used:
-                    max_used_col = max(max_used_col, used)
-                    rows.append(tokens[:used])
-                else:
-                    rows.append([])
-                if numeric_in_row:
-                    numeric_row_count += 1
-                if numeric_row_count > MAX_SHEET_NUMERIC_ROWS:
-                    aborted = True
-                    break
-            trimmed = _trim_sheet_rows(rows)
-            numeric_rows, numeric_cols = _sheet_numeric_shape(trimmed)
-            if aborted or numeric_rows > MAX_SHEET_NUMERIC_ROWS or numeric_cols > MAX_SHEET_NUMERIC_COLS:
-                skipped.append(
-                    {
-                        "file": path.name,
-                        "sheet": sheet.title,
-                        "reason": "large_or_sparse_matrix",
-                        "scanned_rows": scanned_rows,
-                        "numeric_rows": numeric_rows,
-                        "numeric_cols": numeric_cols,
-                        "max_used_col": max_used_col,
-                    }
-                )
-                continue
-            columns.extend(_xlsx_vertical_runs(trimmed, source=f"{path.name}:{sheet.title}"))
-            if trimmed:
-                width = max((len(row) for row in trimmed), default=0)
-                transposed = []
-                for col in range(width):
-                    transposed.append([row[col] if col < len(row) else "" for row in trimmed])
-                columns.extend(_xlsx_vertical_runs(transposed, source=f"{path.name}:{sheet.title}:rows"))
-    finally:
-        workbook.close()
+    tiered = large_sheets_tiered_screened if large_sheets_tiered_screened is not None else []
+    for sheet_name, trimmed in _load_xlsx_sheet_rows(path):
+        numeric_rows, numeric_cols = _sheet_numeric_shape(trimmed)
+        if numeric_rows > EXTREME_SHEET_ROWS or numeric_cols > EXTREME_SHEET_NUMERIC_COLS:
+            skipped.append(
+                {
+                    "file": path.name,
+                    "sheet": sheet_name,
+                    "reason": "extreme_oom_guardrail",
+                    "numeric_rows": numeric_rows,
+                    "numeric_cols": numeric_cols,
+                }
+            )
+            continue
+        source = f"{path.name}:{sheet_name}"
+        if numeric_rows > LONG_SERIES_MIN_ROWS:
+            sheet_columns = _xlsx_whole_columns(trimmed, source=source)
+            for column in sheet_columns:
+                column["tier"] = "long_column" if len(column["values"]) > LONG_SERIES_MIN_ROWS else "short_column"
+            columns.extend(sheet_columns)
+            tiered.append(
+                {
+                    "file": path.name,
+                    "sheet": sheet_name,
+                    "numeric_rows": numeric_rows,
+                    "numeric_cols": numeric_cols,
+                    "series": len(sheet_columns),
+                    "tier": "long_column_o_n",
+                }
+            )
+            continue
+        sheet_columns = _xlsx_vertical_runs(trimmed, source=source)
+        columns.extend(sheet_columns)
+        if trimmed:
+            width = max((len(row) for row in trimmed), default=0)
+            transposed = []
+            for col in range(width):
+                transposed.append([row[col] if col < len(row) else "" for row in trimmed])
+            columns.extend(_xlsx_vertical_runs(transposed, source=f"{source}:rows"))
     return _dedupe_columns(columns)
+
+
+def _xlsx_whole_columns(rows: list[list[str]], *, source: str) -> list[dict[str, Any]]:
+    """Extract one numeric series per column, skipping blank cells instead of splitting runs."""
+    if not rows:
+        return []
+    width = max(len(row) for row in rows)
+    columns: list[dict[str, Any]] = []
+    for col in range(width):
+        values: list[float] = []
+        tokens: list[str] = []
+        label_bits: list[str] = []
+        start = 0
+        for idx, row in enumerate(rows):
+            cell = row[col].strip() if col < len(row) else ""
+            if cell and re.fullmatch(NUM_TOKEN, cell):
+                if not values:
+                    start = idx
+                    label_bits = _nearby_labels(rows, idx, col)
+                values.append(parse_number(cell))
+                tokens.append(cell)
+        if len(values) >= 4:
+            label = "/".join(label_bits) if label_bits else f"c{col}r{start}"
+            columns.append({"source": source, "label": label, "values": values, "tokens": tokens})
+    return columns
 
 
 def _xlsx_vertical_runs(rows: list[list[str]], *, source: str) -> list[dict[str, Any]]:
@@ -977,7 +1172,7 @@ def _xlsx_vertical_runs(rows: list[list[str]], *, source: str) -> list[dict[str,
         start = 0
         for idx, row in enumerate(rows + [[]]):
             cell = row[col].strip() if col < len(row) else ""
-            if cell and re.fullmatch(NUM, cell):
+            if cell and re.fullmatch(NUM_TOKEN, cell):
                 if not run:
                     start = idx
                     label_bits = _nearby_labels(rows, idx, col)
@@ -998,7 +1193,7 @@ def _nearby_labels(rows: list[list[str]], row_idx: int, col: int) -> list[str]:
         for c in range(max(0, col - 2), col + 1):
             if r < len(rows) and c < len(rows[r]):
                 cell = rows[r][c].strip()
-                if cell and not re.fullmatch(NUM, cell) and cell not in labels:
+                if cell and not re.fullmatch(NUM_TOKEN, cell) and cell not in labels:
                     labels.append(cell)
     return labels[:4]
 
@@ -1021,7 +1216,8 @@ def _column_is_trivial_for_digits(column: dict[str, Any]) -> bool:
     label = f"{column.get('source', '')} {column.get('label', '')}".lower()
     if values.size == 0:
         return True
-    if _looks_like_gene_or_go_series(column):
+    long_column = values.size > LONG_SERIES_MIN_ROWS or column.get("tier") == "long_column"
+    if _looks_like_gene_or_go_series(column) and not long_column:
         return True
     if any(tok in label for tok in ("time", "day", "week", "index", "rank", "id")):
         if _is_small_integer_series(values) or _is_monotonic(values):
@@ -1113,17 +1309,25 @@ def load_source_data(
 ) -> list[dict[str, Any]]:
     columns: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
+    tiered: list[dict[str, Any]] = []
     for raw in paths:
         path = Path(raw)
         suffix = path.suffix.lower()
         if suffix == ".csv":
             columns.extend(load_csv_columns(path))
         elif suffix in {".xlsx", ".xlsm"}:
-            columns.extend(load_xlsx_columns(path, skipped_large_sheets=skipped))
+            columns.extend(
+                load_xlsx_columns(
+                    path,
+                    skipped_large_sheets=skipped,
+                    large_sheets_tiered_screened=tiered,
+                )
+            )
         else:
             raise ValueError(f"Unsupported source-data file: {path}")
     if meta is not None:
         meta["skipped_large_sheets"] = skipped
+        meta["large_sheets_tiered_screened"] = tiered
         meta["source_series"] = len(columns)
     return columns
 

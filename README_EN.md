@@ -10,7 +10,7 @@ The work is inspired by 耿同学讲故事, who emphasized side-by-side figure c
 
 - Replaces text-only PDF prompting with runnable modules for image forensics, statistical checks, literature metadata, and a unified CLI.
 - Extracts embedded PDF images, splits light- and dark-background microscopy grids, screens for reuse after rotation, flip, crop, scale, or partial field-of-view overlap, and records ELA plus seam signals on continuous-tone regions.
-- Implements GRIM, GRIMMER, statcheck-style p-value recomputation, trailing-digit tests, identical SDs, constant column relationships, source-data reuse scans, Table 1 count/percentage checks, and p-value clustering. Source-data scans also align slightly unequal series, flag templated fractional parts, run per-workbook trailing-digit checks, and skip oversized matrix sheets.
+- Implements GRIM, GRIMMER, statcheck-style p-value recomputation, trailing-digit tests, identical SDs, constant column relationships, source-data reuse scans, Table 1 count/percentage checks, and p-value clustering. Source-data scans also align slightly unequal series, flag templated fractional parts, and run per-workbook trailing-digit checks. Sparse `.xlsx` files are read with a streaming XML parser; sheets longer than 2,000 rows use an O(N) tiered screen and are listed in `large_sheets_tiered_screened`.
 - Flagged image-reuse pairs also get an aligned pixel-difference overlay. An optional MinerU directory or local MinerU API can be supplied; MinerU is off by default and the toolkit falls back to the PDF parser if it is unavailable.
 - Queries Crossref and PubMed, builds PubPeer lookup URLs, and degrades cleanly on timeout, offline use, or rate limits.
 - Adds bilingual documentation and a pytest suite.
@@ -93,7 +93,7 @@ python3 scripts/analyze_paper.py paper.pdf --out-dir out/full --render-pages
 python3 -m pytest
 ```
 
-Tests use synthetic images and a synthetic PDF. They cover exact, rotated, flipped, and cropped reuse; difference overlays; seam and ELA flags; blank-strip filtering; GRIM; GRIMMER; source-data reuse; unequal-length constant differences; templated decimals; source-data trailing digits; large-sheet skipping and indexed comparison; integer-step noise filtering; count/percentage checks; MinerU directory ingestion and fallback; p-value recomputation; constant column differences; trailing digits; literature parsing with mocked APIs; and an end-to-end `--skip-network` smoke run.
+Tests use synthetic images and a synthetic PDF. They cover exact, rotated, flipped, and cropped reuse; difference overlays; seam and ELA flags; blank-strip filtering; GRIM; GRIMMER; source-data reuse; unequal-length constant differences; templated decimals; source-data trailing digits; tiered large-sheet screening and indexed comparison; integer-step noise filtering; count/percentage checks; MinerU directory ingestion and fallback; p-value recomputation; constant column differences; trailing digits; literature parsing with mocked APIs; and an end-to-end `--skip-network` smoke run.
 
 The upstream example report remains at [test/example-report.md](test/example-report.md) as a record of the earlier prompt-only skill. That example discusses a publicly retracted paper. Automated tests in this fork do not depend on real papers.
 

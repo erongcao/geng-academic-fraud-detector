@@ -63,7 +63,7 @@ python3 scripts/lit_checker.py --pdf PAPER.pdf [--doi DOI] [--pmid PMID] [--auth
 - `sd_fixed_percent_of_mean`：报告 SD 接近均值的固定百分比。
 - `percent_count_mismatch` / `subgroup_count_mismatch`：Table 1 风格的 `n (%)` 与人数不符，或亚组人数之和不等于报告总 n。
 - `trailing_digit_anomaly`：末位数字明显偏离均匀分布。`--source-data` 会把 `.xlsx` / `.csv` 中的小数测量值纳入该检查，并给出各数字计数与比例。
-- 超过约 2000 行或 100 列有效数值的组学/矩阵工作表会跳过，并写入 `skipped_large_sheets`。
+- 超过 2,000 行的长数值列不再整表跳过，而是做 O(N) 整列筛查：完全相同、恒定差值、恒定比值、模板化小数和末位数字。已筛查的大表写入 `large_sheets_tiered_screened`。仅当超过约 50 万行或 500 个数值列时才跳过，并写入 `skipped_large_sheets`。
 - `identical_sds`：大量 SD 完全相同。
 - `p_value_clustering`：较多 p 值落在 0.04–0.05。
 - 如有 Markdown / HTML 表格，会一并解析。
