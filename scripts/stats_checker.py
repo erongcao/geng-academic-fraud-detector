@@ -82,11 +82,43 @@ MEAN_N_RE = re.compile(
 )
 N_RE = re.compile(rf"\bn\s*=\s*({N_VALUE})\b", re.IGNORECASE)
 CONTINUOUS_UNIT_RE = re.compile(
-    r"(?:μmol/L|µmol/L|umol/L|mmol/L|mg/dL|g/L|U/L|IU/L|ng/mL|pg/mL|kPa|mmHg|mL/min|"
+    r"(?:μmol/L|µmol/L|umol/L|mmol/L|nmol/L|mg/dL|g/L|g/dL|U/L|IU/L|ng/mL|pg/mL|µg/mL|ug/mL|"
+    r"kPa|mmHg|cmH2O|mL/min|ml/min|"
+    r"\bnm\b|\bµm\b|\bμm\b|\bum\b|\bmm\b|\bcm\b|"
+    r"mm(?:\^?2|²)|cm(?:\^?2|²)|µm(?:\^?2|²)|μm(?:\^?2|²)|"
+    r"mm(?:\^?3|³)|cm(?:\^?3|³)|"
+    r"\bmV\b|\bµV\b|\buV\b|\bAU\b|a\.u\.|"
+    r"\bbpm\b|beats/min|"
     r"\bTBIL\b|\bDBIL\b|\bALT\b|\bAST\b|\bALP\b|\bGGT\b|\bALB\b|\bIgG\b)",
     re.IGNORECASE,
 )
+PERCENT_RE = re.compile(r"%|％|\bpercent(?:age)?\b", re.IGNORECASE)
+CONTINUOUS_CONTEXT_RE = re.compile(
+    r"(?:"
+    r"\barea\b|\bvolume\b|\bthickness\b|\bdiameter\b|\bpressure\b|\bvoltage\b|"
+    r"\bintensity\b|\bconcentration\b|\bratio\b|\bindex\b|\bindices\b|"
+    r"fold[- ]change|\blatency\b|\bvelocity\b|\bexpression\b|\bviability\b|"
+    r"fluorescence|\bcytokine\b|optical density|\bMFI\b|\bOD\d*\b|absorbance|"
+    r"hydrodynamic|polydispersity|trabecula|morphometr|diopt(?:er|re)|"
+    r"\brefractive\b|axial length|\bppg\b|\bsqi\b|blood pressure|heart rate|"
+    r"tumor volume|tumou?r weight|signal quality|wall thickness|"
+    r"quantification|normalized|relative (?:mRNA|protein|expression)|"
+    r"ventricle|atrium|atria|\bLA\b|\bRA\b|\bLV\b|\bRV\b|"
+    r"\bD\b(?=\s*(?:vs|,|;|\)|$))"
+    r")",
+    re.IGNORECASE,
+)
+DISCRETE_CONTEXT_RE = re.compile(
+    r"(?:"
+    r"likert|questionnaire|survey item|rating scale|"
+    r"number of (?:lesions|episodes|days|questions|items|events|errors)|"
+    r"\b(?:lesion|episode|question)s?\b|"
+    r"integer[- ]scale|counted"
+    r")",
+    re.IGNORECASE,
+)
 GRIM_MIN_N = 5
+GRIMMER_LARGE_N = 80
 P_VALUE_RE = re.compile(rf"\bp\s*(?P<op>[=<>]+)\s*(?P<p>{NUM})", re.IGNORECASE)
 SD_RE = re.compile(rf"(?:SD|sd|标准差)\s*[=:]\s*(?P<sd>{NUM})")
 NUMBER_RE = re.compile(rf"(?<![\w.])({NUM})(?![\w.])")
@@ -109,8 +141,22 @@ def grim_sample_applicable(n: int | None, span: str, context: str = "") -> bool:
     """GRIM/GRIMMER need integer item scores and a realistic sample size."""
     if n is None or int(n) < GRIM_MIN_N:
         return False
-    window = f"{span} {context}"
-    if CONTINUOUS_UNIT_RE.search(window):
+    window = re.sub(r"-\s+", "", f"{span} {context}")
+    if DISCRETE_CONTEXT_RE.search(window) and not PERCENT_RE.search(window) and not CONTINUOUS_UNIT_RE.search(window):
+        return True
+    if PERCENT_RE.search(window) or CONTINUOUS_UNIT_RE.search(window) or CONTINUOUS_CONTEXT_RE.search(window):
+        return False
+    if n is not None and int(n) >= GRIMMER_LARGE_N and not DISCRETE_CONTEXT_RE.search(window):
+        return False
+    return True
+
+
+def grimmer_sample_applicable(n: int | None, span: str, context: str = "", mean_token: str = "") -> bool:
+    """GRIMMER is uninformative for large-n continuous rounding."""
+    if not grim_sample_applicable(n, span, context):
+        return False
+    window = re.sub(r"-\s+", "", f"{span} {context}")
+    if n is not None and int(n) >= GRIMMER_LARGE_N and not DISCRETE_CONTEXT_RE.search(window):
         return False
     return True
 
@@ -270,8 +316,8 @@ def parse_means(text: str) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for match in MEAN_SD_RE.finditer(text):
         n = parse_n_token(match.group("n")) if match.group("n") else None
-        start = max(0, match.start() - 48)
-        end = min(len(text), match.end() + 48)
+        start = max(0, match.start() - 160)
+        end = min(len(text), match.end() + 160)
         rows.append(
             {
                 "mean": parse_number(match.group("mean")),
@@ -283,8 +329,8 @@ def parse_means(text: str) -> list[dict[str, Any]]:
             }
         )
     for match in MEAN_N_RE.finditer(text):
-        start = max(0, match.start() - 48)
-        end = min(len(text), match.end() + 48)
+        start = max(0, match.start() - 160)
+        end = min(len(text), match.end() + 160)
         rows.append(
             {
                 "mean": parse_number(match.group("mean")),
@@ -550,7 +596,9 @@ def analyze_text(
                     location=row["span"],
                 )
             )
-        if row.get("sd") is not None:
+        if row.get("sd") is not None and grimmer_sample_applicable(
+            row.get("n"), row.get("span") or "", row.get("context") or "", row.get("mean_token") or ""
+        ):
             sd_token = None
             sd_match = re.search(rf"(?:±|\+/-|\+\/-)\s*({NUM})", row["span"])
             if sd_match:

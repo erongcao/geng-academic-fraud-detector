@@ -59,7 +59,7 @@ Every finding carries `screening_flag: true`. A flag means “worth a human look
 
 ### Statistics and data
 
-- `grim_inconsistency`: under an integer-scale assumption, the reported mean is incompatible with n. Continuous clinical units (`μmol/L`, `mg/dL`, `U/L`, liver enzymes, and similar) and sample sizes below 5 are skipped.
+- `grim_inconsistency`: under an integer-scale assumption, the reported mean is incompatible with n. Continuous clinical units, percentages, physical/biological measurements (area, thickness, intensity, expression, and similar), large-`n` non-discrete means, and sample sizes below 5 are skipped. Likert, rating-scale, and integer-count means remain eligible.
 - `grimmer_inconsistency`: under an integer-scale and sample-SD assumption, the reported mean and SD are incompatible with n. The same integer-scale and sample-size guardrails apply.
 - `p_value_mismatch`: the p-value recomputed from t/F/χ²/r disagrees with the paper, or the significance decision flips.
 - `welch_marker_mismatch`: a Welch p-value recomputed from mean ± SD (n) disagrees with a nearby significance marker.
@@ -85,7 +85,8 @@ Every finding carries `screening_flag: true`. A flag means “worth a human look
 - `unresolved_reference_doi`: a sampled reference DOI did not resolve.
 - `publication_timeline` / `author_publication_volume`: coarse timeline or volume signals.
 - Timeouts, offline use, and HTTP 429 appear only as `warnings`.
-- Glued PDF tokens such as `10.1038/s41467-024-53104-9.Correspondence` are cleaned back to the article DOI before Crossref / PubMed lookup.
+- Glued PDF tokens such as `10.1038/s41467-024-53104-9.Correspondence` or `10.1172/JCI204312.The` are cleaned back to the article DOI before Crossref / PubMed lookup.
+- Publisher extras such as MDPI `/s1`, AME `/rc`, and eLife `.3.sa0` are stripped to the article DOI. Glued `https://` / `www.` tails are removed.
 - Unbalanced trailing `)`, `]`, `.`, or `,` are stripped, while balanced Elsevier parentheses such as `10.1016/S0140-6736(20)30183-5` are preserved.
 
 ## Suggested review order

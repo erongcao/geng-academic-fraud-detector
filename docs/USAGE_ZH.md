@@ -59,7 +59,7 @@ python3 scripts/lit_checker.py --pdf PAPER.pdf [--doi DOI] [--pmid PMID] [--auth
 
 ### 统计与数据
 
-- `grim_inconsistency`：在整数尺度假设下，报告均值与 n 不相容。连续临床单位（如 `μmol/L`、`mg/dL`、`U/L`、肝酶等）以及样本量小于 5 的情形会跳过。
+- `grim_inconsistency`：在整数尺度假设下，报告均值与 n 不相容。连续临床单位、百分比、面积/厚度/强度/表达量等物理或生物学测量、大样本非离散均值，以及样本量小于 5 的情形会跳过。Likert、评分量表和整数计数均值仍会检查。
 - `grimmer_inconsistency`：在整数尺度与样本 SD 假设下，报告均值和 SD 与 n 不相容。同样适用整数尺度与样本量护栏。
 - `p_value_mismatch`：由报告的 t/F/χ²/r 重算的 p 值与原文不符，或显著性决策翻转。
 - `welch_marker_mismatch`：由均值±SD(n) 重算的 Welch p 值与附近显著性标记不符。
@@ -85,7 +85,8 @@ python3 scripts/lit_checker.py --pdf PAPER.pdf [--doi DOI] [--pmid PMID] [--auth
 - `unresolved_reference_doi`：抽查的参考文献 DOI 未能解析。
 - `publication_timeline` / `author_publication_volume`：粗粒度时间线或发文量信号。
 - 超时、离线、HTTP 429 只会出现在 `warnings` 中。
-- PDF 文本把文章 DOI 粘到后文（如 `10.1038/s41467-024-53104-9.Correspondence`）时，会先清理再查询 Crossref / PubMed。
+- PDF 文本把文章 DOI 粘到后文（如 `10.1038/s41467-024-53104-9.Correspondence`、`10.1172/JCI204312.The`）时，会先清理再查询 Crossref / PubMed。
+- MDPI `/s1`、AME `/rc`、eLife `.3.sa0` 等出版商附加后缀会还原为文章 DOI；粘连的 `https://` / `www.` 也会去掉。
 - 不成对的末尾 `)`、`]`、`.`、`,` 会被去掉；Elsevier DOI 内部成对括号（如 `10.1016/S0140-6736(20)30183-5`）会保留。
 
 ## 建议复核顺序

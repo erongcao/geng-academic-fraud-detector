@@ -61,10 +61,35 @@ DOI_GLUED_LABELS = {
     "updated",
     "revised",
     "available",
+    "the",
+    "this",
+    "that",
+    "these",
+    "those",
+    "in",
+    "on",
+    "for",
+    "and",
+    "but",
+    "with",
+    "from",
+    "here",
+    "our",
+    "we",
+    "to",
+    "a",
+    "an",
 }
 DOI_GLUED_TAIL_RE = re.compile(
     r"^(?P<doi>10\.\d{4,9}/[-._;()/:A-Za-z0-9]+?)"
-    r"(?:[.\s,;:]+)(?P<label>[A-Z][A-Za-z]{2,})$"
+    r"(?:[.\s,;:]+)(?P<label>[A-Z][A-Za-z]{1,})$"
+)
+DOI_GLUED_URL_RE = re.compile(r"(https?://|www\.)", re.IGNORECASE)
+MDPI_SUPPLEMENT_RE = re.compile(r"^(10\.3390/.+?)/s\d+[a-z]?$", re.IGNORECASE)
+AME_SUPPLEMENT_RE = re.compile(r"^(10\.21037/.+?)/(?:rc|prf|coif|dss)$", re.IGNORECASE)
+ELIFE_DOI_RE = re.compile(
+    r"^(10\.7554/elife\.\d+)(?:\.\d+)?(?:\.sa\d+)?$",
+    re.IGNORECASE,
 )
 TITLE_SKIP = {
     "research article",
@@ -75,7 +100,7 @@ TITLE_SKIP = {
 }
 PMID_RE = re.compile(r"\bPMID[:\s]*(\d{5,9})\b", re.IGNORECASE)
 YEAR_RE = re.compile(r"\b(19|20)\d{2}\b")
-USER_AGENT = "geng-academic-fraud-detector/1.2.0 (academic integrity screening; mailto:research@example.invalid)"
+USER_AGENT = "geng-academic-fraud-detector/1.2.1 (academic integrity screening; mailto:research@example.invalid)"
 DEFAULT_TIMEOUT = 12
 
 
@@ -140,18 +165,44 @@ def strip_glued_reference_digits(doi: str) -> str:
     return token
 
 
+def strip_glued_url(doi: str) -> str:
+    """Drop a URL token glued onto a DOI, e.g. 10.1080/...8138https://doi.org/..."""
+    token = doi or ""
+    match = DOI_GLUED_URL_RE.search(token)
+    if not match or match.start() == 0:
+        return token
+    return token[: match.start()].rstrip(" ./;,-")
+
+
+def strip_publisher_doi_suffix(doi: str) -> str:
+    """Remove publisher supplement / review-file suffixes that are not the article DOI."""
+    token = doi or ""
+    mdpi = MDPI_SUPPLEMENT_RE.fullmatch(token)
+    if mdpi:
+        return mdpi.group(1)
+    ame = AME_SUPPLEMENT_RE.fullmatch(token)
+    if ame:
+        return ame.group(1)
+    elife = re.match(r"(10\.7554/eLife\.\d+)(?:\.\d+)?(?:\.sa\d+)?$", token, flags=re.IGNORECASE)
+    if elife:
+        return elife.group(1)
+    return token
+
+
 def normalize_doi(doi: str) -> str:
     doi = doi.strip()
     doi = re.sub(r"^https?://(dx\.)?doi\.org/", "", doi, flags=re.IGNORECASE)
+    doi = strip_glued_url(doi)
     doi = strip_unbalanced_doi_tail(doi)
     doi = clean_glued_doi(doi)
+    doi = strip_publisher_doi_suffix(doi)
     doi = strip_unbalanced_doi_tail(doi)
     return strip_glued_reference_digits(doi)
 
 
 def clean_glued_doi(doi: str) -> str:
     """Strip trailing prose glued onto a DOI by PDF text extraction."""
-    token = strip_unbalanced_doi_tail(doi or "")
+    token = strip_glued_url(strip_unbalanced_doi_tail(doi or ""))
     if not token:
         return token
     # Iteratively peel punctuation + Capitalized English labels.
